@@ -54,6 +54,12 @@ pub struct Settings {
     pub active_provider: String,
     /// Connected Immich server; its API key is in the keychain.
     pub immich_url: String,
+    /// Show "All Photos" under Immich in the sidebar.
+    #[serde(default = "default_true")]
+    pub immich_show_all: bool,
+    /// Selected Immich album IDs to show in the sidebar (None = include all albums).
+    #[serde(default)]
+    pub immich_albums: Option<Vec<String>>,
     /// OAuth client of the signed-in Google account; secret and refresh token are in the keychain.
     pub google_client_id: String,
     /// Apple Photos Library or iCloud Photos sync path.
@@ -101,6 +107,8 @@ impl Default for Settings {
             providers: ai::default_providers(),
             active_provider: "cli:claude".into(),
             immich_url: String::new(),
+            immich_show_all: true,
+            immich_albums: None,
             google_client_id: String::new(),
             apple_photos_path: String::new(),
             amazon_photos_path: String::new(),
@@ -1295,10 +1303,16 @@ fn get_settings(core: St) -> Settings {
 fn save_settings(core: St, mut settings: Settings) -> Result<(), String> {
     {
         let mut s = core.settings.lock().unwrap();
-        // drives and cloud accounts change through their own commands (and downloads add folders in the
-        // background): the UI's copy of them may be out of date
+        // drives, cloud accounts, remote connection endpoints, and MCP token change through their
+        // own validated commands: the UI's copy of them may be out of date or must not redirect credentials
         settings.network_drives = std::mem::take(&mut s.network_drives);
         settings.clouds = std::mem::take(&mut s.clouds);
+        settings.immich_url = std::mem::take(&mut s.immich_url);
+        settings.google_client_id = std::mem::take(&mut s.google_client_id);
+        settings.apple_photos_path = std::mem::take(&mut s.apple_photos_path);
+        settings.amazon_photos_path = std::mem::take(&mut s.amazon_photos_path);
+        settings.adobe_cloud_path = std::mem::take(&mut s.adobe_cloud_path);
+        settings.mcp_token = std::mem::take(&mut s.mcp_token);
         *s = settings;
     }
     core.save_settings()
@@ -1623,8 +1637,8 @@ fn immich_albums(core: St) -> Result<Vec<Value>, String> {
 
 /// Browse an album (None: the favorites) in place; returns the catalog ids to show.
 #[tauri::command(async)]
-fn immich_open(core: St, album: Option<String>, page: Option<u32>) -> Result<Value, String> {
-    remote::immich_open(core.inner(), album.as_deref(), page.unwrap_or(1))
+fn immich_open(core: St, album: Option<String>, page: Option<u32>, order: Option<String>) -> Result<Value, String> {
+    remote::immich_open(core.inner(), album.as_deref(), page.unwrap_or(1), order.as_deref())
 }
 
 #[tauri::command(async)]

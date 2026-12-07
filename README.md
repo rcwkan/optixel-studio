@@ -5,11 +5,11 @@
 **A free, open-source RAW photo editor and photo library that keeps your files and edits on your own computer, with on-device AI and your choice of AI assistant.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v0.3.4-success.svg)](https://github.com/rcwkan/optixel-studio/releases)
+[![Release](https://img.shields.io/badge/Release-v0.4.0-success.svg)](https://github.com/rcwkan/optixel-studio/releases)
 [![Website](https://img.shields.io/badge/Website-optixel.makecade.com-25c6d8.svg)](https://optixel.makecade.com/)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)](https://github.com/rcwkan/optixel-studio/releases)
 
-[**Download**](#-download--install) · [**Quick start**](#-quick-start) · [**Features**](#-features) · [**AI agents**](#-work-with-an-ai-agent) · [**Build from source**](#-build-from-source) · [**Website**](https://optixel.makecade.com/)
+[**Download**](#-download--install) · [**Quick start**](#-quick-start) · [**Features**](#-features) · [**AI agents**](#-work-with-an-ai-agent) · [**Compare**](#-optixel-studio-vs-competitors) · [**Build from source**](#-build-from-source) · [**Website**](https://optixel.makecade.com/)
 
 </div>
 
@@ -62,13 +62,13 @@ Each release includes a `SHA256SUMS.txt` file. Compare it with the checksum of y
 
 ```bash
 # macOS
-shasum -a 256 Optixel.Studio_0.3.4_aarch64.dmg
+shasum -a 256 Optixel.Studio_0.4.0_aarch64.dmg
 
 # Linux
 sha256sum -c SHA256SUMS.txt
 
 # Windows (PowerShell)
-Get-FileHash .\Optixel.Studio_0.3.4_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Optixel.Studio_0.4.0_x64-setup.exe -Algorithm SHA256
 ```
 
 ---
@@ -221,6 +221,51 @@ Then ask, for example: *"Cull the Iceland shoot, grade the picks for landscape, 
 | `retouch_remove_objects` | Remove objects |
 | `ai_reconstruct_and_retouch` | AI denoise, super resolution and generative fill |
 | `batch_export` | Render, save and upload |
+
+</details>
+
+---
+
+## 🏆 Optixel Studio vs. Competitors
+
+See how **Optixel Studio** stacks up against commercial and open-source RAW editors and photo managers—without subscriptions, catalog lock-in, or AI credit caps.
+
+> **Legend:** Rows marked with **`🏆 EXCLUSIVE`** highlight capabilities that **only Optixel Studio** offers—none of Lightroom, ON1 Photo RAW, darktable, or RawTherapee have them natively.
+
+| Feature / Category | **Optixel Studio** ⭐ | **Adobe Lightroom** (Classic / CC) | **ON1 Photo RAW** (2026 / 2027) | **darktable** (v5.6+) | **RawTherapee** (v5.13) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Core Philosophy** | **Modern, AI-native, zero-import RAW editor & photo library** | Subscription-based industry standard for catalog/cloud editing | Commercial all-in-one RAW editor with layers & effects | Open-source virtual darkroom & database-driven RAW pipeline | Specialist, technical single-image RAW developer |
+| **🏆 EXCLUSIVE**<br>**Built-in MCP Server / AI Agents** | **✅ Native Built-in MCP Server** — connect Claude & MCP assistants out of the box with zero plugins | ❌ No native MCP *(unofficial 3rd-party plugins only)* | ❌ No | ❌ No native MCP *(unofficial 3rd-party scripts only)* | ❌ No |
+| **🏆 EXCLUSIVE**<br>**Plain-Language & Agentic AI Editing** | **✅ Edit in Plain Words + Autonomous Shoot Culling & Grading** — manual, conversational, or full AI agent workflow | ❌ Isolated AI buttons & Firefly generative tools only | ❌ Preset/filter AI tools & paid MAX Culling Assistant only | ❌ Optional local ONNX modules (object mask & neural restore) only | ❌ None built-in *(purely manual/algorithmic)* |
+| **🏆 EXCLUSIVE**<br>**Unified AI + Human WYSIWYG Engine** | **✅ Single Unified Pipeline** — exact same engine renders screen, previews, exports & **AI agent vision**; every human & AI edit is an undoable History step | ❌ Separate preview/export caches; no native AI-agent vision sync | ❌ Standard preview/export pipeline; no AI-agent history integration | ❌ 32-bit floating-point scene-referred pixelpipe; no AI vision layer | ❌ 32-bit floating-point engine; no AI integration |
+| **🏆 EXCLUSIVE**<br>**Multi-Source Zero-Import Storage** | **✅ Local Disk, NAS, Cloud Buckets, Immich & Google Photos** natively — **zero import step** | ❌ Local disk (Classic catalog import required) or proprietary Adobe Cloud | ❌ Local disk / NAS; mobile cloud sync requires paid subscription | ❌ Local disk / mounted drives only *(database import required)* | ❌ Local folders only *(No DAM)* |
+| **🏆 EXCLUSIVE**<br>**Modern Rust Codebase** | **✅ Written in Rust** — modern memory safety, fast hardware acceleration, zero legacy bloat | ❌ Legacy C++ / Lua codebase + heavy Creative Cloud services | ❌ C++ / ML frameworks; heavy GPU/VRAM requirements | ❌ Legacy C / C++ with OpenCL | ❌ Legacy C++ (CPU-focused) |
+| **🏆 EXCLUSIVE**<br>**Permissive Open-Source License** | **✅ Open Source (MIT)** *(Permissive, commercial- & developer-friendly)* | ❌ Proprietary (Closed Source) | ❌ Proprietary (Closed Source) | ⚠️ Open Source (GPLv3 Copyleft) | ⚠️ Open Source (GPLv3 Copyleft) |
+| **Cost / Pricing** | **$0 — 100% Free Forever** *(No tiers, no paywalls, no ads)* | **$11.99–$19.99/mo** (~$144–$240/yr) subscription required | **$99.99–$199** one-time (paid annual upgrades) or **$79.99–$149.99/yr** sub | **$0** — Free & Open Source | **$0** — Free & Open Source |
+| **Non-Destructive Workflow** | **100% Non-Destructive** — originals never touched; **every manual & AI edit is a reversible History step** | Non-destructive (Catalog / XMP sidecars) | Non-destructive (Sidecars / Catalog) | Non-destructive (Database + XMP / `.dtdata` sidecars) | Non-destructive (`.pp3` sidecar profiles) |
+| **Batch Editing** | **Yes** — manual batch editing & **autonomous AI whole-shoot grading** | Yes (Sync settings & presets) | Yes (Sync & batch processing) | Yes (Styles & history copy/paste) | Yes (Processing queue & profile copy) |
+| **Import Step Required?** | **No Import Step** — browse, cull, and edit photos directly where they live | **Yes** — requires catalog import (Classic) or cloud upload (CC) | Optional (direct folder browsing or Cataloged Folders) | **Yes** — requires importing folders into Lighttable database | No (basic file browser only) |
+| **Organization & DAM** | **Full Photo Library:** Gallery, file tagging, geotagging, **facial recognition**, cloud sync | Full DAM: Collections, keywords, ratings, geotagging, face tagging | Full DAM: Albums, keywords, ratings, AI Culling Assistant *(MAX tier)* | Lighttable DAM: Collections, tags, ratings, geotagging *(No face recognition)* | **None** *(Basic file browser; requires pairing with external DAM)* |
+| **AI Credit Limits & Lock-In** | **Zero Credit Limits** — bring your own AI assistant; transparent, undoable edits | **Metered Monthly Credits** (250–1,000/mo) locked to Adobe Firefly | No credit meters, but key AI tools gated behind higher-priced MAX edition | No credit limits (local ONNX models only; no assistant workflow) | N/A |
+| **Platforms Supported** | **Windows, macOS, Linux** | Windows, macOS, iOS, Android, Web *(No Linux)* | Windows, macOS, iOS, Android *(No Linux)* | Windows, macOS, Linux | Windows, macOS, Linux, BSD |
+| **Privacy & Offline Use** | **Privacy-First:** Works offline, **no tracking, no ads, no registration required** | Requires Adobe account, telemetry, periodic online license checks | Requires account sign-in & activation; cloud AI uses remote rendering | Privacy-first, offline, no account required | Privacy-first, offline, no account required |
+| **Interface & Customization** | Modern UI with **Dark Mode & Theme support**, built-in viewer | Polished UI; rigid Adobe layout | Refreshed light/dark themes; can feel cluttered with stacked tools | Customizable CSS themes, but dense and intimidating for beginners | Highly technical panel layout; steep learning curve |
+
+<details>
+<summary><b>What only Optixel Studio offers (6 exclusive capabilities) &amp; switcher guide</b></summary>
+
+1. **Native, Built-in MCP Server (Zero Plugins or Hacks):** Connect Claude or any MCP-compatible assistant in seconds—Lightroom and darktable rely on unofficial third-party scripts/plugins, and ON1 and RawTherapee have no MCP support.
+2. **Plain-Language Conversational Editing & Autonomous Whole-Shoot Grading:** Dial sliders by hand, type edits in plain English, or delegate full-shoot culling and grading to an AI assistant—with zero Firefly credit meters or MAX-tier paywalls.
+3. **Unified WYSIWYG Rendering Engine Shared with AI Vision & Unified History:** The exact same pipeline drives your screen, previews, exports, and what the AI agent inspects; every manual and AI edit is a reversible step in History.
+4. **Native Multi-Source Zero-Import Support:** Point directly at **local folders, NAS, cloud storage buckets, Immich, and Google Photos** with zero import step.
+5. **Modern Rust Architecture:** Written from the ground up in **Rust** for memory safety and crisp GPU-accelerated performance across Windows, macOS, and Linux.
+6. **Permissive MIT Open-Source License:** Free forever for hobbyists, commercial studios, and open-source contributors (unlike closed-source commercial suites or copyleft GPLv3 tools).
+- **Exclusive Combination — Free + Open Source + Facial Recognition DAM:** Only Optixel Studio delivers a full facial-recognition photo library for $0 across Windows, macOS, and Linux.
+
+**Which switcher are you?**
+- **Leaving Adobe Lightroom?** Keep full photo library management, facial recognition, geotagging, and non-destructive RAW editing—while ditching monthly subscriptions, Adobe Cloud lock-in, and generative credit limits, and gaining native Linux support plus a built-in MCP server for AI shoot culling.
+- **Considering ON1 Photo RAW?** Get instant, no-import folder and NAS editing *plus* native Immich, Google Photos, and cloud bucket integration, without paying $100–$199 upfront or upgrading every year for new AI features.
+- **Using darktable or RawTherapee?** Keep 100% open-source privacy and cross-platform Linux/Mac/Windows freedom, while upgrading to a modern Rust engine, permissive MIT licensing, zero-import multi-source library management (with facial recognition), and seamless natural-language + MCP AI workflows.
 
 </details>
 

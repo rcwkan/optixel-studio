@@ -700,6 +700,7 @@ export function Duplicate({ settings, selected, jobs, dupJobs }: { settings: Set
         {d.kind === "immich" &&
           (which === "from" ? (
             <select className={`${field} w-full`} value={d.album} onChange={(e) => patch({ album: e.target.value })}>
+              <option value="all">All Photos</option>
               <option value="favorites">★ Favorites</option>
               {albums.map((a) => (
                 <option key={a.id} value={a.id}>

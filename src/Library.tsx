@@ -1,7 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { message, open } from "@tauri-apps/plugin-dialog";
 import { ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
-import { api, AutoFunction, CloudAccount, CloudFolder, Culling, fileManagerName, Filter, flagName, FolderLoading, FolderProgress, ImmichAlbum, JobProgress, LABEL_COLORS, LABELS, NetworkDrive, Photo, Settings, Source, thumbUrl } from "./api";
+import { api, AutoFunction, CloudAccount, CloudFolder, Culling, fileManagerName, Filter, flagName, FolderLoading, FolderProgress, ImmichAlbum, JobProgress, LABEL_COLORS, LABELS, NetworkDrive, Photo, Settings, SortBy, SortDir, Source, thumbUrl } from "./api";
 import { AutoJobsStore, AutoView, FUNCS } from "./AutoView";
 import { Btn, HUE, Hue, Icon, Panel, Stars } from "./controls";
 import { FaceSearch } from "./People";
@@ -108,10 +108,16 @@ export function Library(p: Props) {
   const hasAdvFilters = Boolean(f.copy_type || f.aspect || f.edited != null);
   const advFilterCount = [f.copy_type, f.aspect, f.edited != null ? f.edited : null].filter(Boolean).length;
   const immichUrl = p.settings?.immich_url;
+  const showAllImmich = p.settings?.immich_show_all ?? true;
+  const visibleImmichAlbums =
+    p.settings?.immich_albums == null ? albums : albums.filter((a) => p.settings!.immich_albums!.includes(a.id));
   const drives = p.settings?.network_drives ?? [];
   const clouds = p.settings?.clouds ?? [];
-  useEffect(() => {
+  const refreshImmichAlbums = () => {
     if (immichUrl) api.immichAlbums().then(setAlbums, () => setAlbums([]));
+  };
+  useEffect(() => {
+    refreshImmichAlbums();
   }, [immichUrl]);
   const driveKey = drives.map((d) => d.id).join();
   const checkDrives = () => api.networkStatus().then((l) => setOnline(Object.fromEntries(l.map((d) => [d.id, d.online]))));
@@ -187,7 +193,7 @@ export function Library(p: Props) {
   // Photo services: the connected ones show under Cloud & services, the others are offered by its ＋.
   // All but Immich are synced into a folder of the catalog: one row each, with its pick or sync.
   const services: { source: Source; label: string; hint: string; on: boolean; dir?: string; sync?: [string, string, (() => void) | undefined] }[] = [
-    { source: "immich", label: "Immich", hint: "Browse the albums on your Immich server", on: !!immichUrl },
+    { source: "immich", label: "Immich", hint: "Browse photos and albums on your Immich server", on: !!immichUrl },
     { source: "google", label: "Google Photos", hint: "Pick photos to download and edit", on: !!p.settings?.google_client_id, dir: googleDir, sync: ["＋", "Pick photos…", p.onPickGoogle] },
     { source: "apple", label: "Apple iCloud Photos", hint: "Your Photos library or iCloud folder", on: !!p.settings?.apple_photos_path, dir: appleDir, sync: ["↻", "Sync iCloud Photos", p.onSyncApple] },
     { source: "amazon", label: "Amazon Photos", hint: "Your Amazon Photos sync folder", on: !!p.settings?.amazon_photos_path, dir: amazonDir, sync: ["↻", "Sync Amazon Photos", p.onSyncAmazon] },
@@ -343,6 +349,7 @@ export function Library(p: Props) {
                   loading: isCurLoading,
                   progress: isCurLoading ? p.loadingFolder?.progress : undefined,
                   onClick: () => p.onOpenDrive(d).then(checkDrives),
+                  onReload: () => p.onOpenDrive(d).then(checkDrives),
                 }}
               />
             );
@@ -392,7 +399,52 @@ export function Library(p: Props) {
             })}
           {immichUrl && (
             <>
-              <SubHead label="Immich">{manage("immich")}</SubHead>
+              <SubHead label="Immich">
+                <div className="flex items-center">
+                  <button
+                    type="button"
+                    title="Reload Immich"
+                    className={side}
+                    onClick={() => {
+                      refreshImmichAlbums();
+                      if (f.immich_album === "all") p.onImmich("all", "All Photos");
+                      else if (f.immich_album === "favorites") p.onImmich(null, "Favorites");
+                      else if (f.immich_album) {
+                        const albName = albums.find((a) => a.id === f.immich_album)?.name ?? "Album";
+                        p.onImmich(f.immich_album, albName);
+                      }
+                    }}
+                  >
+                    ↻
+                  </button>
+                  {manage("immich")}
+                </div>
+              </SubHead>
+              {showAllImmich && (
+                <FolderRow
+                  indent
+                  label="All Photos"
+                  hue="violet"
+                  icon={<Icon d={ICONS.photos} />}
+                  active={f.view === "immich:all"}
+                  loading={p.loadingFolder?.viewId === "immich:all"}
+                  progress={p.loadingFolder?.viewId === "immich:all" ? p.loadingFolder.progress : undefined}
+                  onClick={() => p.onImmich("all", "All Photos")}
+                  actions={
+                    <button
+                      type="button"
+                      title="Reload All Photos"
+                      className={side}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        p.onImmich("all", "All Photos");
+                      }}
+                    >
+                      ↻
+                    </button>
+                  }
+                />
+              )}
               <FolderRow
                 indent
                 label="Favorites"
@@ -402,8 +454,21 @@ export function Library(p: Props) {
                 loading={p.loadingFolder?.viewId === "immich:"}
                 progress={p.loadingFolder?.viewId === "immich:" ? p.loadingFolder.progress : undefined}
                 onClick={() => p.onImmich(null, "Favorites")}
+                actions={
+                  <button
+                    type="button"
+                    title="Reload Favorites"
+                    className={side}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      p.onImmich(null, "Favorites");
+                    }}
+                  >
+                    ↻
+                  </button>
+                }
               />
-              {albums.map((a) => {
+              {visibleImmichAlbums.map((a) => {
                 const isCurLoading = p.loadingFolder?.viewId === `immich:${a.id}`;
                 return (
                   <FolderRow
@@ -417,6 +482,19 @@ export function Library(p: Props) {
                     loading={isCurLoading}
                     progress={isCurLoading ? p.loadingFolder?.progress : undefined}
                     onClick={() => p.onImmich(a.id, a.name)}
+                    actions={
+                      <button
+                        type="button"
+                        title={`Reload ${a.name}`}
+                        className={side}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          p.onImmich(a.id, a.name);
+                        }}
+                      >
+                        ↻
+                      </button>
+                    }
                   />
                 );
               })}
@@ -425,9 +503,27 @@ export function Library(p: Props) {
           {clouds.map((a) => (
             <div key={a.id}>
               <SubHead label={a.name}>
-                <button title={`Download a folder of ${a.name}`} className={side} onClick={() => setBrowse(a)}>
-                  ＋
-                </button>
+                <div className="flex items-center">
+                  {a.folders.length > 0 && (
+                    <button
+                      type="button"
+                      title={`Reload ${a.name}`}
+                      className={side}
+                      onClick={() => {
+                        void api.cloudLocalDirs().then(setCloudDirs);
+                        const openDir = cloudDirs.find(
+                          (c) => c.id === a.id && (f.view === `cloud:${a.id}:${c.path}` || (f.folder != null && under(f.folder, c.local))),
+                        );
+                        if (openDir) p.onOpenCloud(openDir, a.name);
+                      }}
+                    >
+                      ↻
+                    </button>
+                  )}
+                  <button title={`Download a folder of ${a.name}`} className={side} onClick={() => setBrowse(a)}>
+                    ＋
+                  </button>
+                </div>
               </SubHead>
               {cloudDirs
                 .filter((c) => c.id === a.id)
@@ -446,6 +542,19 @@ export function Library(p: Props) {
                       loading={isCurLoading}
                       progress={isCurLoading ? p.loadingFolder?.progress : undefined}
                       onClick={() => p.onOpenCloud(c, a.name)}
+                      actions={
+                        <button
+                          type="button"
+                          title={`Reload ${c.path || "All files"}`}
+                          className={side}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            p.onOpenCloud(c, a.name);
+                          }}
+                        >
+                          ↻
+                        </button>
+                      }
                     />
                   );
                 })}
@@ -523,6 +632,147 @@ export function Library(p: Props) {
             )}
             <span className="text-[9px] text-neutral-400">{showAdvFilter ? "▲" : "▼"}</span>
           </button>
+
+          {(() => {
+            const sortBy: SortBy = f.sort_by ?? "captured_at";
+            const sortDir: SortDir = f.sort_dir ?? "desc";
+            const dirTitle =
+              sortBy === "filename" || sortBy === "camera"
+                ? sortDir === "asc"
+                  ? "A → Z — click for Z → A"
+                  : "Z → A — click for A → Z"
+                : sortBy === "rating"
+                  ? sortDir === "desc"
+                    ? "Highest rating first — click for lowest first"
+                    : "Lowest rating first — click for highest first"
+                  : sortDir === "desc"
+                    ? "Newest first — click for oldest first"
+                    : "Oldest first — click for newest first";
+            return (
+              <div className="flex items-center rounded bg-neutral-800 border border-neutral-700/60 text-neutral-300">
+                <span className="pl-2 text-neutral-400 select-none">Sort</span>
+                <select
+                  className="bg-transparent px-1.5 py-1 text-[11px] outline-none cursor-pointer"
+                  value={sortBy}
+                  title={f.immich_album ? "Sort order (Asc/Desc also reorders Immich server pages)" : "Sort photos"}
+                  onChange={(e) => {
+                    const nextBy = e.target.value as SortBy;
+                    const nextDir: SortDir = nextBy === "filename" || nextBy === "camera" ? "asc" : "desc";
+                    p.setFilter({ ...f, sort_by: nextBy, sort_dir: nextDir });
+                  }}
+                >
+                  <option value="captured_at">Date</option>
+                  <option value="filename">Name</option>
+                  <option value="rating">Rating</option>
+                  <option value="imported_at">Added</option>
+                  <option value="edited_at">Edited</option>
+                  <option value="camera">Camera</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => p.setFilter({ ...f, sort_dir: sortDir === "desc" ? "asc" : "desc" })}
+                  className="border-l border-neutral-700/60 px-2 py-1 text-[11px] font-medium hover:bg-neutral-700 hover:text-white cursor-pointer"
+                  title={dirTitle}
+                >
+                  {sortDir === "desc" ? "↓" : "↑"}
+                </button>
+              </div>
+            );
+          })()}
+
+          {(() => {
+            let activeReload: { title: string; loading: boolean; run: () => void } | null = null;
+            if (f.immich_album != null) {
+              if (f.immich_album === "all") {
+                activeReload = {
+                  title: "Reload All Photos from Immich",
+                  loading: p.loadingFolder?.viewId === "immich:all",
+                  run: () => {
+                    refreshImmichAlbums();
+                    p.onImmich("all", "All Photos");
+                  },
+                };
+              } else if (f.immich_album === "favorites") {
+                activeReload = {
+                  title: "Reload Favorites from Immich",
+                  loading: p.loadingFolder?.viewId === "immich:",
+                  run: () => {
+                    refreshImmichAlbums();
+                    p.onImmich(null, "Favorites");
+                  },
+                };
+              } else {
+                const albId = f.immich_album;
+                const albName = albums.find((a) => a.id === albId)?.name ?? "Album";
+                activeReload = {
+                  title: `Reload ${albName} from Immich`,
+                  loading: p.loadingFolder?.viewId === `immich:${albId}`,
+                  run: () => {
+                    refreshImmichAlbums();
+                    p.onImmich(albId, albName);
+                  },
+                };
+              }
+            } else {
+              const activeDrive = drives.find((d) => f.view === `drive:${d.id}` || (f.folder != null && under(f.folder, d.path)));
+              if (activeDrive) {
+                const targetFolder = f.folder && f.folder !== activeDrive.path ? f.folder : null;
+                activeReload = {
+                  title: `Reload ${activeDrive.name}`,
+                  loading: p.loadingFolder?.viewId === `drive:${activeDrive.id}` || (f.folder != null && p.loadingFolder?.viewId === `folder:${f.folder}`),
+                  run: () => {
+                    if (targetFolder) {
+                      p.onOpenFolder(targetFolder);
+                    } else {
+                      p.onOpenDrive(activeDrive).then(checkDrives);
+                    }
+                  },
+                };
+              } else {
+                const activeCloudDir = cloudDirs.find(
+                  (c) => f.view === `cloud:${c.id}:${c.path}` || (f.folder != null && under(f.folder, c.local)),
+                );
+                if (activeCloudDir) {
+                  const acctName = clouds.find((a) => a.id === activeCloudDir.id)?.name ?? "Cloud";
+                  activeReload = {
+                    title: `Reload ${acctName} › ${activeCloudDir.path || "All files"}`,
+                    loading: p.loadingFolder?.viewId === `cloud:${activeCloudDir.id}:${activeCloudDir.path}`,
+                    run: () => p.onOpenCloud(activeCloudDir, acctName),
+                  };
+                } else {
+                  const activeService = services.find(
+                    (s) => s.on && s.dir && (f.view === s.source || (f.folder != null && under(f.folder, s.dir))),
+                  );
+                  if (activeService) {
+                    activeReload = {
+                      title: `Reload ${activeService.label}`,
+                      loading: p.loadingFolder?.viewId === activeService.source || p.loadingFolder?.viewId === `folder:${activeService.dir}`,
+                      run: () => {
+                        if (activeService.sync?.[0] === "↻") {
+                          activeService.sync[2]?.();
+                        } else {
+                          p.onOpenFolder(activeService.dir!);
+                        }
+                      },
+                    };
+                  }
+                }
+              }
+            }
+            if (!activeReload) return null;
+            return (
+              <button
+                type="button"
+                disabled={activeReload.loading}
+                onClick={activeReload.run}
+                title={activeReload.title}
+                className="flex items-center gap-1 rounded bg-neutral-800 border border-neutral-700/60 px-2 py-1 text-[11px] font-medium text-neutral-300 hover:bg-neutral-700 hover:text-white disabled:opacity-50 cursor-pointer"
+              >
+                <span className={activeReload.loading ? "inline-block animate-spin" : ""}>↻</span>
+                <span>{activeReload.loading ? "Reloading…" : "Reload"}</span>
+              </button>
+            );
+          })()}
 
           {p.selected.length >= 2 && p.onOpenCompare && (
             <button
@@ -1127,7 +1377,7 @@ function FolderNode({
   depth: number;
   p: Props;
   /** a drive's own row, instead of the plain folder row */
-  root?: { label: string; title: string; icon: ReactNode; count?: number; active: boolean; loading: boolean; progress?: FolderProgress; onClick: () => void };
+  root?: { label: string; title: string; icon: ReactNode; count?: number; active: boolean; loading: boolean; progress?: FolderProgress; onClick: () => void; onReload?: () => void };
   onRemove?: () => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -1165,6 +1415,19 @@ function FolderNode({
             }}
             actions={
               <div className="flex items-center gap-0.5">
+                {root?.onReload && (
+                  <button
+                    type="button"
+                    className="px-1 text-neutral-400 hover:text-neutral-200"
+                    title={`Reload ${root.label}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      root.onReload?.();
+                    }}
+                  >
+                    ↻
+                  </button>
+                )}
                 <button
                   type="button"
                   className="px-1 text-neutral-400 hover:text-neutral-200"
@@ -1893,6 +2156,31 @@ export function RemoteDialog({ source, settings, setSettings, onClose }: { sourc
   const [secret, setSecret] = useState(""); // Immich API key or Google client secret
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
+  const [immichAlbums, setImmichAlbums] = useState<ImmichAlbum[]>([]);
+  const [albumsLoading, setAlbumsLoading] = useState(false);
+  const [albumsError, setAlbumsError] = useState("");
+
+  const loadImmichAlbums = () => {
+    setAlbumsLoading(true);
+    setAlbumsError("");
+    api
+      .immichAlbums()
+      .then(setImmichAlbums)
+      .catch((e) => setAlbumsError(String(e)))
+      .finally(() => setAlbumsLoading(false));
+  };
+
+  useEffect(() => {
+    if (source === "immich" && connected) {
+      loadImmichAlbums();
+    }
+  }, [source, connected]);
+
+  const saveImmichPrefs = (patch: Partial<Pick<Settings, "immich_show_all" | "immich_albums">>) => {
+    const next = { ...settings, ...patch };
+    setSettings(next);
+    api.saveSettings(next).catch((e) => setError(String(e)));
+  };
 
   useEffect(() => {
     if (!path) {
@@ -2059,9 +2347,114 @@ export function RemoteDialog({ source, settings, setSettings, onClose }: { sourc
         ) : (
           <div className="space-y-1 text-neutral-300">
             {source === "immich" && (
-              <p>
-                Connected to <span className="text-neutral-100">{settings.immich_url}</span>. Albums appear in the sidebar. Opening a photo downloads it once; Save to Immich stacks your edit on top of the original.
-              </p>
+              <div className="space-y-3">
+                <p>
+                  Connected to <span className="text-neutral-100">{settings.immich_url}</span>. Opening a photo downloads it once; Save to Immich stacks your edit on top of the original.
+                </p>
+                <div className="space-y-2 border-t border-neutral-800 pt-3">
+                  <div className="text-[11px] font-medium text-neutral-400">Show in sidebar</div>
+                  <label className="flex cursor-pointer items-center gap-2 text-neutral-200">
+                    <input
+                      type="checkbox"
+                      checked={settings.immich_show_all ?? true}
+                      onChange={(e) => saveImmichPrefs({ immich_show_all: e.target.checked })}
+                    />
+                    <span>Show All Photos</span>
+                  </label>
+                  <div className="space-y-1.5 pt-1">
+                    <div className="flex items-center gap-4 text-neutral-200">
+                      <span className="text-neutral-400">Albums:</span>
+                      <label className="flex cursor-pointer items-center gap-1.5">
+                        <input
+                          type="radio"
+                          name="immich-albums-mode"
+                          checked={settings.immich_albums == null}
+                          onChange={() => saveImmichPrefs({ immich_albums: null })}
+                        />
+                        <span>All albums</span>
+                      </label>
+                      <label className="flex cursor-pointer items-center gap-1.5">
+                        <input
+                          type="radio"
+                          name="immich-albums-mode"
+                          checked={settings.immich_albums != null}
+                          onChange={() =>
+                            saveImmichPrefs({
+                              immich_albums: immichAlbums.map((a) => a.id),
+                            })
+                          }
+                        />
+                        <span>Selected albums</span>
+                      </label>
+                    </div>
+                    {settings.immich_albums != null && (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px] text-neutral-400">
+                          <span>
+                            {immichAlbums.filter((a) => settings.immich_albums?.includes(a.id)).length} of {immichAlbums.length} selected
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              className="text-sky-400 hover:text-sky-300"
+                              onClick={() => saveImmichPrefs({ immich_albums: immichAlbums.map((a) => a.id) })}
+                            >
+                              Select all
+                            </button>
+                            <button
+                              type="button"
+                              className="text-neutral-400 hover:text-neutral-200"
+                              onClick={() => saveImmichPrefs({ immich_albums: [] })}
+                            >
+                              Clear
+                            </button>
+                          </div>
+                        </div>
+                        {albumsLoading ? (
+                          <p className="text-[11px] text-neutral-400">Loading albums…</p>
+                        ) : albumsError ? (
+                          <div className="flex items-center justify-between gap-2 text-[11px] text-red-400">
+                            <span className="truncate">{albumsError}</span>
+                            <button type="button" className="shrink-0 text-sky-400 hover:text-sky-300" onClick={loadImmichAlbums}>
+                              Retry
+                            </button>
+                          </div>
+                        ) : immichAlbums.length === 0 ? (
+                          <p className="text-[11px] text-neutral-400">No albums found on your Immich server.</p>
+                        ) : (
+                          <div className="max-h-48 divide-y divide-neutral-700/40 overflow-y-auto rounded border border-neutral-700/70 bg-neutral-800/50">
+                            {immichAlbums.map((a) => {
+                              const selected = settings.immich_albums?.includes(a.id) ?? false;
+                              return (
+                                <label
+                                  key={a.id}
+                                  className="flex cursor-pointer items-center justify-between gap-2 px-2.5 py-1.5 hover:bg-neutral-700/40"
+                                >
+                                  <span className="flex min-w-0 items-center gap-2">
+                                    <input
+                                      type="checkbox"
+                                      checked={selected}
+                                      onChange={(e) => {
+                                        const cur = settings.immich_albums ?? [];
+                                        const next = e.target.checked
+                                          ? Array.from(new Set([...cur, a.id]))
+                                          : cur.filter((id) => id !== a.id);
+                                        saveImmichPrefs({ immich_albums: next });
+                                      }}
+                                    />
+                                    <span className="truncate text-neutral-200">{a.name}</span>
+                                  </span>
+                                  <span className="shrink-0 tabular-nums text-[11px] text-neutral-400">{a.count}</span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
             )}
             {source === "google" && (
               <p>

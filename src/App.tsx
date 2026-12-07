@@ -2,7 +2,7 @@ import { listen } from "@tauri-apps/api/event";
 import { ask, open } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Log } from "./Agent";
-import { api, AppInfo, AutoFunction, AutoResult, CloudFolder, Culling, Develop as Dev, DuplicateOptions, DuplicateResult, Filter, FolderLoading, forgetRoot, getFirstFolder, loadLastFolder, loadRoots, rememberLastFolder, rememberRoot, JobProgress, LABELS, NetworkDrive, Photo, Place, setThumbsDir, Settings, Source, UpdateInfo } from "./api";
+import { api, AppInfo, AutoFunction, AutoResult, CloudFolder, Culling, Develop as Dev, DuplicateOptions, DuplicateResult, Filter, FolderLoading, forgetRoot, getFirstFolder, loadLastFolder, loadRoots, rememberLastFolder, rememberRoot, JobProgress, LABELS, NetworkDrive, Photo, Place, setThumbsDir, Settings, SortBy, SortDir, Source, UpdateInfo } from "./api";
 import { AutoJobsStore, FUNCS, resultIds } from "./AutoView";
 import { AiTaskState, Develop } from "./Develop";
 import { ExportDialog, Library, RemoteDialog, SelectMods } from "./Library";
@@ -13,6 +13,23 @@ import { ModelDownloadStore } from "./AiModels";
 import { UpdateModal } from "./UpdateModal";
 import { People } from "./People";
 import { applyTheme, getStoredTheme } from "./theme";
+
+const SORT_KEY = "optixel:sort";
+const SORT_FIELDS: SortBy[] = ["captured_at", "filename", "rating", "imported_at", "edited_at", "camera"];
+function loadSortPref(): { sort_by: SortBy; sort_dir: SortDir } {
+  try {
+    const raw = localStorage.getItem(SORT_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      const sort_by = SORT_FIELDS.includes(parsed?.sort_by) ? parsed.sort_by : "captured_at";
+      const sort_dir: SortDir = parsed?.sort_dir === "asc" ? "asc" : "desc";
+      return { sort_by, sort_dir };
+    }
+  } catch {
+    // ignore storage parse failures
+  }
+  return { sort_by: "captured_at", sort_dir: "desc" };
+}
 
 type Module = "library" | "people" | "develop" | "settings";
 const MODULES: [Module, string][] = [
@@ -27,15 +44,16 @@ export default function App() {
   const [module, setModule] = useState<Module>("library");
   const [libraryAutoFn, setLibraryAutoFn] = useState<AutoFunction | null>(null);
   const [filter, setFilter] = useState<Filter>(() => {
+    const sort = loadSortPref();
     const last = loadLastFolder();
     if (last) {
-      return { folder: last, flat: true, view: `folder:${last}` };
+      return { folder: last, flat: true, view: `folder:${last}`, ...sort };
     }
     const r = loadRoots();
     if (r.length > 0) {
-      return { folder: r[0], flat: true, view: `folder:${r[0]}` };
+      return { folder: r[0], flat: true, view: `folder:${r[0]}`, ...sort };
     }
-    return { view: "loading" };
+    return { view: "loading", ...sort };
   });
   const [photos, setPhotos] = useState<Photo[]>([]);
   const [folders, setFolders] = useState<[string, number][]>([]);
@@ -48,7 +66,7 @@ export default function App() {
   const [regenProgress, setRegenProgress] = useState<{ done: number; total: number } | null>(null);
   const [exportIds, setExportIds] = useState<number[] | null>(null);
   const [remote, setRemote] = useState<Source | null>(null);
-  const [albumPages, setAlbumPages] = useState<{ album: string | null; next: number | null } | null>(null);
+  const [albumPages, setAlbumPages] = useState<{ album: string | null; name: string; next: number | null; order: SortDir } | null>(null);
   const loadingPage = useRef(false);
   const [jobs, setJobs] = useState<Record<string, JobProgress>>({});
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("appearance");
@@ -126,6 +144,20 @@ export default function App() {
   const reloadRef = useRef(reload);
   reloadRef.current = reload;
   useEffect(() => void reload(), [reload]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        SORT_KEY,
+        JSON.stringify({
+          sort_by: filter.sort_by ?? "captured_at",
+          sort_dir: filter.sort_dir ?? "desc",
+        }),
+      );
+    } catch {
+      // ignore storage write failures
+    }
+  }, [filter.sort_by, filter.sort_dir]);
 
   useEffect(() => {
     if (!photos.length) return;
@@ -631,7 +663,10 @@ export default function App() {
     }
   };
 
-  const openImmich = async (album: string | null, name: string) => {
+  const immichOrder: SortDir = (filter.sort_dir ?? "desc") === "asc" ? "asc" : "desc";
+
+  const openImmich = async (album: string | null, name: string, orderOverride?: SortDir) => {
+    const order = orderOverride ?? immichOrder;
     const viewId = `immich:${album ?? ""}`;
     const isSwitching = filter.view !== viewId;
     setLoadingFolder({ viewId, name });
@@ -641,8 +676,8 @@ export default function App() {
     setFilter((f) => ({ ...f, folder: null, immich_album: album ?? "favorites", ids: null, people: null, view: viewId, in_bin: null }));
     setStatus(`Opening ${name}…`);
     try {
-      const { next } = await api.immichOpen(album, 1);
-      setAlbumPages({ album, next });
+      const { next } = await api.immichOpen(album, 1, order);
+      setAlbumPages({ album, name, next, order });
       setStatus("");
     } catch (e) {
       setStatus(`Immich: ${e}`);
@@ -659,7 +694,7 @@ export default function App() {
     if (!nextPage || !cur || loadingPage.current) return;
     loadingPage.current = true;
     try {
-      const { next } = await api.immichOpen(cur.album, nextPage);
+      const { next } = await api.immichOpen(cur.album, nextPage, cur.order);
       setAlbumPages((s) => (s === cur ? { ...cur, next } : s)); // ignore if the album was reopened meanwhile
     } catch (e) {
       setStatus(`Immich: ${e}`);
@@ -667,6 +702,12 @@ export default function App() {
     }
     loadingPage.current = false;
   };
+
+  useEffect(() => {
+    if (filter.immich_album != null && albumPages != null && albumPages.order !== immichOrder && !loadingFolder) {
+      void openImmich(albumPages.album, albumPages.name, immichOrder);
+    }
+  }, [filter.immich_album, immichOrder]);
 
   const pickGoogle = async () => {
     const viewId = "google";
@@ -819,7 +860,7 @@ export default function App() {
   const openBin = () => {
     setSelected([]);
     setActiveId(null);
-    setFilter({ folder: null, immich_album: null, ids: null, people: null, view: "bin", in_bin: true });
+    setFilter((f) => ({ folder: null, immich_album: null, ids: null, people: null, view: "bin", in_bin: true, sort_by: f.sort_by, sort_dir: f.sort_dir }));
   };
 
   // a second, explicit "are you sure" before acting on this many photos at once
@@ -1242,7 +1283,7 @@ export default function App() {
           jobs={jobs}
           onOpenSettings={() => (setSettingsTab("ai"), setModule("settings"))}
           onShowPhotos={(people, label) => {
-            setFilter({ people, view: `people:${label}`, folder: null, immich_album: null, ids: null, in_bin: null });
+            setFilter((f) => ({ people, view: `people:${label}`, folder: null, immich_album: null, ids: null, in_bin: null, sort_by: f.sort_by, sort_dir: f.sort_dir }));
             setModule("library");
           }}
         />
