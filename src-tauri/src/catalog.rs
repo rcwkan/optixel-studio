@@ -193,6 +193,10 @@ pub struct Filter {
     pub camera: Option<String>,
     /// Filter photos by presence of GPS location
     pub has_location: Option<bool>,
+    /// captured_at | filename | rating | imported_at | edited_at | camera
+    pub sort_by: Option<String>,
+    /// asc | desc
+    pub sort_dir: Option<String>,
 }
 
 const TEXT_COLS: &str = "(filename LIKE ? OR camera LIKE ? OR lens LIKE ? OR keywords LIKE ? \
@@ -311,7 +315,20 @@ pub fn query(c: &Connection, f: &Filter) -> Result<Vec<Photo>, String> {
             }
         }
     }
-    sql += " ORDER BY COALESCE(captured_at, ''), filename, id LIMIT ?";
+    sql += match (f.sort_by.as_deref().unwrap_or("captured_at"), f.sort_dir.as_deref().unwrap_or("asc")) {
+        ("captured_at", "desc") => " ORDER BY (captured_at IS NULL OR captured_at = '') ASC, captured_at DESC, filename DESC, id DESC LIMIT ?",
+        ("filename", "desc") => " ORDER BY LOWER(filename) DESC, filename DESC, id DESC LIMIT ?",
+        ("filename", _) => " ORDER BY LOWER(filename) ASC, filename ASC, id ASC LIMIT ?",
+        ("rating", "desc") => " ORDER BY rating DESC, COALESCE(captured_at, '') DESC, filename ASC, id ASC LIMIT ?",
+        ("rating", _) => " ORDER BY rating ASC, COALESCE(captured_at, '') ASC, filename ASC, id ASC LIMIT ?",
+        ("imported_at", "desc") => " ORDER BY imported_at DESC, id DESC LIMIT ?",
+        ("imported_at", _) => " ORDER BY imported_at ASC, id ASC LIMIT ?",
+        ("edited_at", "desc") => " ORDER BY (edited_at IS NULL) ASC, edited_at DESC, id DESC LIMIT ?",
+        ("edited_at", _) => " ORDER BY (edited_at IS NULL) ASC, edited_at ASC, id ASC LIMIT ?",
+        ("camera", "desc") => " ORDER BY (camera IS NULL OR camera = '') ASC, LOWER(COALESCE(camera, '')) DESC, COALESCE(captured_at, '') DESC, filename ASC, id ASC LIMIT ?",
+        ("camera", _) => " ORDER BY (camera IS NULL OR camera = '') ASC, LOWER(COALESCE(camera, '')) ASC, COALESCE(captured_at, '') ASC, filename ASC, id ASC LIMIT ?",
+        _ => " ORDER BY COALESCE(captured_at, '') ASC, filename ASC, id ASC LIMIT ?",
+    };
     args.push(f.limit.unwrap_or(1_000_000).into());
     let mut st = c.prepare(&sql).map_err(es)?;
     let rows = st.query_map(params_from_iter(args), row).map_err(es)?;
@@ -1104,8 +1121,24 @@ pub fn to_dynamic(img: &develop::Img) -> DynamicImage {
 }
 
 pub fn write_jpeg(path: &Path, img: &DynamicImage) -> Result<(), String> {
-    let file = std::io::BufWriter::new(fs::File::create(path).map_err(es)?);
-    img.to_rgb8().write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(file, 82)).map_err(es)
+    use std::io::Write;
+    static PART_SEQ: AtomicUsize = AtomicUsize::new(0);
+    let mut part_name = path.file_name().ok_or("invalid thumbnail path")?.to_os_string();
+    part_name.push(format!(".{}.part", PART_SEQ.fetch_add(1, Ordering::Relaxed)));
+    let part = path.with_file_name(part_name);
+    let res = (|| -> Result<(), String> {
+        let mut file = std::io::BufWriter::new(fs::File::create(&part).map_err(es)?);
+        img.to_rgb8()
+            .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 82))
+            .map_err(es)?;
+        file.flush().map_err(es)?;
+        drop(file);
+        fs::rename(&part, path).map_err(es)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    res
 }
 
 fn scan(dir: &Path, out: &mut Vec<PathBuf>, deep: bool) {
@@ -1727,5 +1760,41 @@ mod tests {
 
         save_develop(&c, 1, &d, "Add mask").unwrap();
         assert_eq!(history(&c, 1).unwrap().len(), 6, "Adding a second mask must not overwrite the first");
+    }
+
+    #[test]
+    fn query_sorts_by_field_and_direction() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        c.execute(
+            "INSERT INTO photos (id, path, folder, filename, captured_at, camera, rating) VALUES
+             (1, '/p/b.jpg', '/p', 'b.jpg', '2024-01-01 10:00:00', 'Sony A7IV', 3),
+             (2, '/p/A.jpg', '/p', 'A.jpg', '2024-05-01 10:00:00', 'Canon R5', 5),
+             (3, '/p/c.jpg', '/p', 'c.jpg', NULL, NULL, 1)",
+            [],
+        )
+        .unwrap();
+
+        let ids = |sort_by: &str, sort_dir: &str| -> Vec<i64> {
+            query(
+                &c,
+                &Filter {
+                    sort_by: Some(sort_by.into()),
+                    sort_dir: Some(sort_dir.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect()
+        };
+
+        assert_eq!(ids("captured_at", "desc"), vec![2, 1, 3], "newest first, NULL capture date last");
+        assert_eq!(ids("captured_at", "asc"), vec![3, 1, 2], "oldest/empty first (default order)");
+        assert_eq!(ids("filename", "asc"), vec![2, 1, 3], "case-insensitive filename asc");
+        assert_eq!(ids("filename", "desc"), vec![3, 1, 2], "case-insensitive filename desc");
+        assert_eq!(ids("rating", "desc"), vec![2, 1, 3], "highest rating first");
+        assert_eq!(ids("camera", "asc"), vec![2, 1, 3], "camera asc with NULL last");
     }
 }

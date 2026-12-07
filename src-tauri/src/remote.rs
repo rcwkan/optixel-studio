@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -74,7 +74,11 @@ pub fn disconnect(core: &Core, source: &str) -> Result<Settings, String> {
     match source {
         "immich" => {
             ai::set_key(IMMICH_KEY, "")?;
-            update_settings(core, |s| s.immich_url.clear())
+            update_settings(core, |s| {
+                s.immich_url.clear();
+                s.immich_show_all = true;
+                s.immich_albums = None;
+            })
         }
         "google" => {
             ai::set_key(GOOGLE_KEY, "")?;
@@ -113,19 +117,28 @@ fn immich_albums_at(url: &str, key: &str) -> Result<Vec<Value>, String> {
     Ok(albums.iter().map(|a| json!({"id": a["id"], "name": a["albumName"], "count": a["assetCount"]})).collect())
 }
 
+fn validate_immich_url(url: &str) -> Result<(), String> {
+    let parsed = tauri::Url::parse(url).map_err(|e| format!("invalid Immich address: {e}"))?;
+    if (parsed.scheme() != "http" && parsed.scheme() != "https") || parsed.host_str().is_none() {
+        return Err("Immich address must use http or https".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn immich(core: &Core) -> Result<(String, String), String> {
     let url = core.settings.lock().unwrap().immich_url.clone();
-    let key = ai::key(IMMICH_KEY).filter(|_| !url.is_empty()).ok_or("Immich is not connected")?;
+    if url.is_empty() {
+        return Err("Immich is not connected".into());
+    }
+    validate_immich_url(&url)?;
+    let key = ai::key(IMMICH_KEY).ok_or("Immich is not connected")?;
     Ok((url, key))
 }
 
 /// Checks the address and key (listing albums needs `album.read`), then stores both.
 pub fn immich_connect(core: &Core, url: &str, key: &str) -> Result<Settings, String> {
     let url = immich_base(url);
-    let parsed = tauri::Url::parse(&url).map_err(|e| format!("invalid Immich address: {e}"))?;
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        return Err("Immich address must use http or https".into());
-    }
+    validate_immich_url(&url)?;
     let key = key.trim();
     immich_albums_at(&url, key)?;
     ai::set_key(IMMICH_KEY, key)?;
@@ -157,24 +170,26 @@ fn is_https_url(url: &str) -> bool {
 /// Photos per page when browsing an album; the grid asks for the next page as you scroll.
 const PAGE: u32 = 250;
 
-/// Every image of an album (the favorites when `album` is None), page by page.
+/// Every image of an album (`Some("all")` for all images, `None` for favorites, `Some(id)` for a specific album), page by page.
 pub fn immich_assets(core: &Core, album: Option<&str>) -> Result<Vec<Value>, String> {
     let (url, key) = immich(core)?;
     let (mut out, mut page) = (vec![], Some(1));
     while let Some(p) = page {
-        let (assets, next) = immich_page(&url, &key, album, p)?;
+        let (assets, next) = immich_page(&url, &key, album, p, "asc")?;
         out.extend(assets);
         page = next;
     }
     Ok(out)
 }
 
-/// One page of an album's images (the favorites when `album` is None), oldest first like the
-/// grid, plus the next page number if there is one.
-fn immich_page(url: &str, key: &str, album: Option<&str>, page: u32) -> Result<(Vec<Value>, Option<u32>), String> {
+/// One page of an album's images (`Some("all")` for all images, `None` for favorites, `Some(id)`
+/// for a specific album), ordered `asc` or `desc` by capture date, plus the next page number if there is one.
+fn immich_page(url: &str, key: &str, album: Option<&str>, page: u32, order: &str) -> Result<(Vec<Value>, Option<u32>), String> {
     // ponytail: pre-3.2 search fields (deprecated, still served by Immich 3.x) keep older servers working; move to `filter` + `cursor` once those are rare
-    let mut q = json!({"type": "IMAGE", "size": PAGE, "page": page, "order": "asc", "withExif": true});
+    let order = if order == "desc" { "desc" } else { "asc" };
+    let mut q = json!({"type": "IMAGE", "size": PAGE, "page": page, "order": order, "withExif": true});
     match album {
+        Some("all") => {}
         Some(id) => q["albumIds"] = json!([id]),
         None => q["isFavorite"] = json!(true),
     }
@@ -187,21 +202,21 @@ fn immich_page(url: &str, key: &str, album: Option<&str>, page: u32) -> Result<(
     Ok((assets, next))
 }
 
-/// Browse an album (None: the favorites) in place, a page at a time. Each asset becomes an
-/// `immich://<id>` catalog row with the server's thumbnail; nothing else downloads until a
-/// photo is opened or exported. Page 1 starts the album over, so photos removed in Immich
-/// drop out. Returns the next page number, or null at the end. Photos new to the catalog can be culled
-/// automatically (Settings › Storage).
-pub fn immich_open(core: &Arc<Core>, album: Option<&str>, page: u32) -> Result<Value, String> {
+/// Browse an album (`Some("all")` for all images, `None` for favorites, `Some(id)` for a specific
+/// album) in place, a page at a time. Each asset becomes an `immich://<id>` catalog row with the
+/// server's thumbnail; nothing else downloads until a photo is opened or exported. Page 1 starts
+/// the view over, so photos removed in Immich drop out. Returns the next page number, or null at
+/// the end. Photos new to the catalog can be culled automatically (Settings › Storage).
+pub fn immich_open(core: &Arc<Core>, album: Option<&str>, page: u32, order: Option<&str>) -> Result<Value, String> {
     let (url, key) = immich(core)?;
-    let mut r = open_from_immich(core, &url, &key, album, page)?;
+    let mut r = open_from_immich(core, &url, &key, album, page, order.unwrap_or("asc"))?;
     let added: Vec<i64> = serde_json::from_value(r["added"].take()).unwrap_or_default();
     crate::auto::after_import(core, added, "immich");
     Ok(r)
 }
 
-fn open_from_immich(core: &Core, url: &str, key: &str, album: Option<&str>, page: u32) -> Result<Value, String> {
-    let (assets, next) = immich_page(url, key, album, page.max(1))?;
+fn open_from_immich(core: &Core, url: &str, key: &str, album: Option<&str>, page: u32, order: &str) -> Result<Value, String> {
+    let (assets, next) = immich_page(url, key, album, page.max(1), order)?;
     let member = album.unwrap_or("favorites");
     let (mut need_thumb, mut added) = (vec![], vec![]);
     {
@@ -247,7 +262,8 @@ fn open_from_immich(core: &Core, url: &str, key: &str, album: Option<&str>, page
             tx.execute("INSERT OR IGNORE INTO immich_albums (album, path) VALUES (?, ?)", (member, &path)).map_err(es)?;
             let mut st = tx.prepare_cached("SELECT id FROM photos WHERE path = ? AND master_id IS NULL").map_err(es)?;
             for id in st.query_map([&path], |r| r.get::<_, i64>(0)).map_err(es)?.flatten() {
-                if !core.thumb_path(id).exists() {
+                let tp = core.thumb_path(id);
+                if fs::metadata(&tp).map_or(true, |m| m.len() == 0) {
                     need_thumb.push((id, asset));
                 }
             }
@@ -255,23 +271,64 @@ fn open_from_immich(core: &Core, url: &str, key: &str, album: Option<&str>, page
         tx.commit().map_err(es)?;
     }
     let (agent, done) = (agent(), AtomicUsize::new(0));
-    need_thumb.par_iter().for_each(|(id, asset)| {
-        let res = (|| {
-            let mut r = agent.get(&format!("{url}/api/assets/{asset}/thumbnail")).header("x-api-key", key).call().map_err(es)?;
-            if r.status().as_u16() >= 400 {
-                return Err(format!("HTTP {}", r.status().as_u16()));
+    let written: Vec<i64> = need_thumb
+        .par_iter()
+        .filter_map(|(id, asset)| {
+            let res = fetch_immich_thumb(&agent, url, key, asset).and_then(|img| catalog::write_jpeg(&core.thumb_path(*id), &img));
+            if let Err(e) = &res {
+                eprintln!("immich thumbnail {asset}: {e}");
             }
-            let img = image::load_from_memory(&r.body_mut().read_to_vec().map_err(es)?).map_err(es)?;
-            catalog::write_jpeg(&core.thumb_path(*id), &img)
-        })();
-        if let Err(e) = res {
-            eprintln!("immich thumbnail {asset}: {e}");
+            let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+            core.emit("import-progress", json!({"label": "Loading thumbnails", "done": n, "total": need_thumb.len()}));
+            res.ok().map(|()| *id)
+        })
+        .collect();
+    if !written.is_empty() {
+        let mut c = core.db();
+        let tx = c.transaction().map_err(es)?;
+        {
+            let mut st = tx.prepare_cached("UPDATE photos SET thumb_v = thumb_v + 1 WHERE id = ?").map_err(es)?;
+            for id in &written {
+                st.execute([id]).map_err(es)?;
+            }
         }
-        let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-        core.emit("import-progress", json!({"label": "Loading thumbnails", "done": n, "total": need_thumb.len()}));
-    });
+        tx.commit().map_err(es)?;
+    }
     core.emit("catalog-changed", json!({}));
     Ok(json!({"next": next, "added": added}))
+}
+
+fn fetch_immich_thumb(agent: &ureq::Agent, url: &str, key: &str, asset: &str) -> Result<image::DynamicImage, String> {
+    let get_bytes = |endpoint: &str| -> Result<Vec<u8>, String> {
+        let mut last_err = String::new();
+        for attempt in 0..2 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            match agent.get(endpoint).header("x-api-key", key).call() {
+                Ok(mut r) if r.status().as_u16() < 400 => match r.body_mut().with_config().limit(25 * 1024 * 1024).read_to_vec() {
+                    Ok(bytes) => return Ok(bytes),
+                    Err(e) => last_err = es(e),
+                },
+                Ok(r) => last_err = format!("HTTP {}", r.status().as_u16()),
+                Err(e) => last_err = es(e),
+            }
+        }
+        Err(last_err)
+    };
+    let thumb_url = format!("{url}/api/assets/{asset}/thumbnail");
+    let preview_url = format!("{url}/api/assets/{asset}/thumbnail?size=preview");
+    let mut img = match get_bytes(&thumb_url).and_then(|b| image::load_from_memory(&b).map_err(es)) {
+        Ok(img) => img,
+        Err(_) => {
+            let bytes = get_bytes(&preview_url)?;
+            image::load_from_memory(&bytes).map_err(es)?
+        }
+    };
+    if img.width() > 600 || img.height() > 600 {
+        img = img.thumbnail(600, 600);
+    }
+    Ok(img)
 }
 
 /// Mirror these photos' stars and pick/reject to Immich: stars → rating 1-5 (none → unrated),
@@ -347,7 +404,21 @@ pub fn immich_preview(core: &Core, id: &str) -> Result<image::DynamicImage, Stri
     if r.status().as_u16() >= 400 {
         return Err(format!("Immich preview: HTTP {}", r.status().as_u16()));
     }
-    image::load_from_memory(&r.body_mut().read_to_vec().map_err(es)?).map_err(es)
+    let bytes = r.body_mut().with_config().limit(25 * 1024 * 1024).read_to_vec().map_err(es)?;
+    image::load_from_memory(&bytes).map_err(es)
+}
+
+fn immich_asset_lock(id: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|_, v| v.strong_count() > 0);
+    if let Some(existing) = guard.get(id).and_then(|w| w.upgrade()) {
+        return existing;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    guard.insert(id.to_string(), Arc::downgrade(&lock));
+    lock
 }
 
 /// `creds` is only asked for on a cache miss, so downloaded photos open offline.
@@ -355,6 +426,8 @@ fn original_from_immich(core: &Core, id: &str, creds: impl FnOnce() -> Result<(S
     if !is_safe_asset_id(id) {
         return Err("invalid Immich asset id".into());
     }
+    let _lock = immich_asset_lock(id);
+    let _guard = _lock.lock().unwrap_or_else(|e| e.into_inner());
     let (mut it, cached) = cached_original(core, id)?;
     if let Some(p) = cached {
         return Ok(p);
@@ -990,7 +1063,11 @@ fn download(agent: &ureq::Agent, it: &Item, auth: (&str, &str), dir: &Path, stem
     let ct = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("");
     let Some(ext) = save_ext(&it.name, ct) else { return Ok(None) };
     // Write aside, then rename: an interrupted download never looks complete.
-    let (path, part) = (dir.join(format!("{stem}.{ext}")), dir.join(format!("{stem}.{ext}.part")));
+    static PART_SEQ: AtomicUsize = AtomicUsize::new(0);
+    let (path, part) = (
+        dir.join(format!("{stem}.{ext}")),
+        dir.join(format!("{stem}.{ext}.{}.part", PART_SEQ.fetch_add(1, Ordering::Relaxed))),
+    );
     let res = fs::File::create(&part)
         .and_then(|mut f| io::copy(&mut r.body_mut().as_reader(), &mut f))
         .and_then(|_| fs::rename(&part, &path));
@@ -1131,7 +1208,7 @@ mod tests {
         });
         let dir = std::env::temp_dir().join(format!("ols-remote-test-{}", crate::new_token()));
         let core = Core::open(dir.clone()).unwrap();
-        let page = |n| open_from_immich(&core, &url, "k", Some("a1"), n).unwrap()["next"].as_u64();
+        let page = |n| open_from_immich(&core, &url, "k", Some("a1"), n, "asc").unwrap()["next"].as_u64();
         let album = || catalog::query(&core.db(), &catalog::Filter { immich_album: Some("a1".into()), ..Default::default() }).unwrap();
         assert_eq!((page(1), album().len()), (Some(2), 1), "one page at a time");
         assert_eq!((page(2), album().len()), (None, 2));
@@ -1154,6 +1231,124 @@ mod tests {
     }
 
     #[test]
+    fn immich_all_photos_opens_without_album_or_favorite_filter() {
+        let mut jpeg = vec![];
+        image::DynamicImage::new_rgb8(8, 8).write_to(&mut io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg).unwrap();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", server.server_addr().to_ip().unwrap().port());
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let mut bytes = vec![];
+                req.as_reader().read_to_end(&mut bytes).unwrap();
+                let body = String::from_utf8_lossy(&bytes);
+                let json = |v: Value| ("application/json", v.to_string().into_bytes());
+                let (ct, data) = match req.url() {
+                    "/api/search/metadata" => {
+                        let q = serde_json::from_str::<Value>(&body).unwrap();
+                        assert_eq!(q["order"].as_str(), Some("desc"), "expected desc order in search query: {q}");
+                        assert!(q.get("albumIds").is_none(), "expected no albumIds filter for All Photos: {q}");
+                        assert!(q.get("isFavorite").is_none(), "expected no isFavorite filter for All Photos: {q}");
+                        json(json!({"assets": {"items": [
+                            {"id": "u-fav", "originalFileName": "IMG_FAV.JPG", "isFavorite": true},
+                            {"id": "u-reg", "originalFileName": "IMG_REG.JPG", "isFavorite": false}
+                        ], "nextPage": Value::Null}}))
+                    }
+                    "/api/assets/u-fav/thumbnail" | "/api/assets/u-reg/thumbnail" => ("image/jpeg", jpeg.clone()),
+                    _ => ("text/plain", vec![]),
+                };
+                let code = if data.is_empty() { 500 } else { 200 };
+                let h = tiny_http::Header::from_bytes(&b"Content-Type"[..], ct.as_bytes()).unwrap();
+                let _ = req.respond(tiny_http::Response::from_data(data).with_status_code(code).with_header(h));
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("ols-remote-all-test-{}", crate::new_token()));
+        let core = Core::open(dir.clone()).unwrap();
+        let res = open_from_immich(&core, &url, "k", Some("all"), 1, "desc").unwrap();
+        assert_eq!(res["next"], Value::Null);
+        let photos = catalog::query(&core.db(), &catalog::Filter { immich_album: Some("all".into()), ..Default::default() }).unwrap();
+        let paths: Vec<&str> = photos.iter().map(|p| p.path.as_str()).collect();
+        assert_eq!(paths.len(), 2);
+        assert!(paths.contains(&"immich://u-fav"));
+        assert!(paths.contains(&"immich://u-reg"));
+        assert!(photos.iter().all(|p| p.thumb_v >= 1 && fs::metadata(core.thumb_path(p.id)).is_ok_and(|m| m.len() > 0)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn immich_thumbnail_fallback_and_version_bump() {
+        let mut jpeg = vec![];
+        image::DynamicImage::new_rgb8(800, 800).write_to(&mut io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg).unwrap();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", server.server_addr().to_ip().unwrap().port());
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let mut bytes = vec![];
+                req.as_reader().read_to_end(&mut bytes).unwrap();
+                let json = |v: Value| (200, "application/json", v.to_string().into_bytes());
+                let (code, ct, data) = match req.url() {
+                    "/api/search/metadata" => json(json!({"assets": {"items": [
+                        {"id": "u-miss", "originalFileName": "IMG_MISS.JPG"}
+                    ], "nextPage": Value::Null}})),
+                    "/api/assets/u-miss/thumbnail" => (404, "text/plain", b"not found".to_vec()),
+                    "/api/assets/u-miss/thumbnail?size=preview" => (200, "image/jpeg", jpeg.clone()),
+                    _ => (500, "text/plain", vec![]),
+                };
+                let h = tiny_http::Header::from_bytes(&b"Content-Type"[..], ct.as_bytes()).unwrap();
+                let _ = req.respond(tiny_http::Response::from_data(data).with_status_code(code).with_header(h));
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("ols-remote-thumb-test-{}", crate::new_token()));
+        let core = Core::open(dir.clone()).unwrap();
+        open_from_immich(&core, &url, "k", Some("a1"), 1, "asc").unwrap();
+        let photos = catalog::query(&core.db(), &catalog::Filter { immich_album: Some("a1".into()), ..Default::default() }).unwrap();
+        assert_eq!(photos.len(), 1);
+        assert!(photos[0].thumb_v >= 1, "thumb_v should bump after thumbnail write");
+        let tp = core.thumb_path(photos[0].id);
+        assert!(fs::metadata(&tp).is_ok_and(|m| m.len() > 0));
+        let thumb_img = image::open(&tp).unwrap();
+        assert!(thumb_img.width() <= 600 && thumb_img.height() <= 600);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn immich_concurrent_original_downloads_once() {
+        let mut jpeg = vec![];
+        image::DynamicImage::new_rgb8(8, 8).write_to(&mut io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg).unwrap();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", server.server_addr().to_ip().unwrap().port());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        std::thread::spawn(move || {
+            for req in server.incoming_requests() {
+                let (code, ct, data) = match req.url() {
+                    "/api/assets/u-conc/original" => {
+                        hits_srv.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(50));
+                        (200, "image/jpeg", jpeg.clone())
+                    }
+                    _ => (404, "text/plain", vec![]),
+                };
+                let h = tiny_http::Header::from_bytes(&b"Content-Type"[..], ct.as_bytes()).unwrap();
+                let _ = req.respond(tiny_http::Response::from_data(data).with_status_code(code).with_header(h));
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("ols-remote-conc-test-{}", crate::new_token()));
+        let core = Arc::new(Core::open(dir.clone()).unwrap());
+        catalog::add_photo(&core.db(), "immich://u-conc", "Immich", "IMG_CONC.JPG", &Default::default(), &Default::default()).unwrap();
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let core = core.clone();
+                let url = url.clone();
+                std::thread::spawn(move || original_from_immich(&core, "u-conc", || Ok((url, "k".to_string()))))
+            })
+            .collect();
+        let paths: Vec<PathBuf> = handles.into_iter().map(|h| h.join().unwrap().unwrap()).collect();
+        assert!(paths.iter().all(|p| p == &paths[0] && p.is_file()));
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "concurrent opens must download the original only once");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn remote_asset_ids_and_urls_reject_traversal_or_plaintext() {
         assert!(is_safe_asset_id("u-1"));
         assert!(is_safe_asset_id("0198c1d2-7e4f-7a3b-9c5d-1e2f3a4b5c6d"));
@@ -1167,5 +1362,15 @@ mod tests {
         assert!(is_https_url("https://lh3.googleusercontent.com/abc"));
         assert!(!is_https_url("http://lh3.googleusercontent.com/abc"));
         assert!(!is_https_url("file:///etc/passwd"));
+    }
+
+    #[test]
+    fn immich_rejects_invalid_stored_url() {
+        let dir = std::env::temp_dir().join(format!("ols-remote-url-test-{}", crate::new_token()));
+        let core = Core::open(dir.clone()).unwrap();
+        core.settings.lock().unwrap().immich_url = "file:///etc/passwd".into();
+        let err = immich(&core).unwrap_err();
+        assert!(err.contains("http or https"), "unexpected error: {err}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

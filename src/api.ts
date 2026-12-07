@@ -30,6 +30,9 @@ export type Photo = {
 export type CopyType = "all" | "original" | "copy" | "edited" | "unedited_original" | "edited_original";
 export type AspectFilter = "all" | "landscape" | "portrait" | "square";
 
+export type SortBy = "captured_at" | "filename" | "rating" | "imported_at" | "edited_at" | "camera";
+export type SortDir = "asc" | "desc";
+
 export type Filter = {
   folder?: string | null;
   /** only the folder's own photos, not its subfolders */
@@ -43,7 +46,7 @@ export type Filter = {
   copy_type?: CopyType | null;
   /** landscape | portrait | square */
   aspect?: AspectFilter | null;
-  /** Loaded pages of an Immich album (album id, or "favorites") */
+  /** Loaded pages of an Immich album (album id, "all", or "favorites") */
   immich_album?: string | null;
   /** Only these photos (e.g. the results of an auto function) */
   ids?: number[] | null;
@@ -61,6 +64,8 @@ export type Filter = {
   camera?: string | null;
   /** Filter by presence of GPS location */
   has_location?: boolean | null;
+  sort_by?: SortBy | null;
+  sort_dir?: SortDir | null;
 };
 
 export type FolderProgress = {
@@ -261,6 +266,8 @@ export type Settings = {
   providers: Provider[];
   active_provider: string;
   immich_url: string;
+  immich_show_all?: boolean;
+  immich_albums?: string[] | null;
   google_client_id: string;
   apple_photos_path?: string;
   amazon_photos_path?: string;
@@ -766,8 +773,8 @@ export const api = {
     invoke<Develop>("ai_delete_removal", { id, removalId }),
   immichConnect: (url: string, key: string) => invoke<Settings>("immich_connect", { url, key }),
   immichAlbums: () => invoke<ImmichAlbum[]>("immich_albums"),
-  /** Load one page of an album (null = favorites) into the catalog; page 1 starts it over */
-  immichOpen: (album: string | null, page: number) => invoke<{ next: number | null }>("immich_open", { album, page }),
+  /** Load one page of an album (null = favorites, "all" = all photos) into the catalog; page 1 starts it over */
+  immichOpen: (album: string | null, page: number, order?: SortDir) => invoke<{ next: number | null }>("immich_open", { album, page, order }),
   googleConnect: (clientId: string, clientSecret: string) => invoke<Settings>("google_connect", { clientId, clientSecret }),
   googleImport: () => invoke<RemoteImport>("google_import"),
   appleDetect: () => invoke<{ found: boolean; default_path: string }>("apple_detect"),
