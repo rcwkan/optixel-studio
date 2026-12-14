@@ -279,6 +279,30 @@ fn percent_encode_query(s: &str) -> String {
     out
 }
 
+const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Verify that an update download URL parses cleanly as HTTPS on an official release host.
+fn validate_update_download_url(url: &str) -> Result<(), String> {
+    let parsed = tauri::Url::parse(url).map_err(|_| "Invalid download URL".to_string())?;
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Download URL must use HTTPS without embedded credentials".into());
+    }
+    let host = parsed.host_str().unwrap_or("");
+    let path = parsed.path();
+    let has_traversal = path.split('/').any(|seg| seg == "..");
+    if has_traversal {
+        return Err("Download URL contains invalid path segments".into());
+    }
+    let is_official = (host == "github.com"
+        && path.starts_with("/rcwkan/optixel-studio/releases/download/"))
+        || host == "updates.optixel.studio"
+        || host == "optixel-studio-updates.workers.dev";
+    if !is_official {
+        return Err("Download URL must originate from official Optixel Studio release servers".into());
+    }
+    Ok(())
+}
+
 /// Download an update asset file, saving it into the Downloads or cache directory and emitting progress events.
 pub fn download_update_file(
     app: &tauri::AppHandle,
@@ -286,14 +310,7 @@ pub fn download_update_file(
     filename: &str,
     expected_sha256: Option<&str>,
 ) -> Result<PathBuf, String> {
-    // Security: verify download URL is from official domains
-    let is_official = url.starts_with("https://github.com/rcwkan/optixel-studio/releases/download/")
-        || url.starts_with("https://updates.optixel.studio/")
-        || url.starts_with("https://optixel-studio-updates.workers.dev/");
-
-    if !is_official {
-        return Err("Download URL must originate from official Optixel Studio release servers".into());
-    }
+    validate_update_download_url(url)?;
 
     let clean_filename: String = filename
         .chars()
@@ -331,6 +348,9 @@ pub fn download_update_file(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
+    if total > MAX_UPDATE_DOWNLOAD_BYTES {
+        return Err("Update package exceeds maximum allowed download size".into());
+    }
 
     let _ = fs::remove_file(&part_file);
     let download_res = (|| -> Result<String, String> {
@@ -350,9 +370,12 @@ pub fn download_update_file(
             if n == 0 {
                 break;
             }
+            got = got.saturating_add(n as u64);
+            if got > MAX_UPDATE_DOWNLOAD_BYTES {
+                return Err("Update download exceeded maximum allowed size".into());
+            }
             sha_ctx.update(&buf[..n]);
             file.write_all(&buf[..n]).map_err(es)?;
-            got += n as u64;
 
             if last_emit.elapsed().as_millis() >= 100 || (total > 0 && got >= total) {
                 last_emit = std::time::Instant::now();
@@ -464,6 +487,256 @@ fn verify_installer_path(path: &Path, allowed_dir: &Path) -> Result<(PathBuf, St
     }
 
     Ok((canon_path, ext))
+}
+
+/// Result of an install attempt, returned to the frontend.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstallResult {
+    /// True when the new version was installed in place and only a restart is needed.
+    pub installed: bool,
+    /// True when the app should be relaunched to finish the update.
+    pub restart_required: bool,
+    /// Path of the installed application bundle (macOS) if known.
+    pub app_path: Option<String>,
+    pub message: String,
+}
+
+/// Path of the app bundle that should receive the update on restart.
+static INSTALLED_APP_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+mod mac_install {
+    use super::*;
+    use std::process::Command;
+
+    const BUNDLE_ID: &str = "org.optixel.studio";
+
+    /// Locate the `.app` bundle the current process is running from.
+    fn current_bundle() -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let exe = fs::canonicalize(&exe).unwrap_or(exe);
+        // .../Foo.app/Contents/MacOS/binary
+        let bundle = exe.parent()?.parent()?.parent()?.to_path_buf();
+        if bundle.extension().and_then(|e| e.to_str()) == Some("app") {
+            Some(bundle)
+        } else {
+            None
+        }
+    }
+
+    /// Decide where the new bundle should be written. Normally this replaces the
+    /// running bundle; when running from a DMG, a translocated path or a dev build,
+    /// fall back to `/Applications/<name>.app`.
+    pub fn target_bundle(new_app_name: &str) -> PathBuf {
+        if let Some(b) = current_bundle() {
+            let s = b.to_string_lossy();
+            let unsuitable = s.starts_with("/Volumes/")
+                || s.contains("/AppTranslocation/")
+                || s.contains("/target/debug/")
+                || s.contains("/target/release/");
+            if !unsuitable {
+                return b;
+            }
+        }
+        PathBuf::from("/Applications").join(new_app_name)
+    }
+
+    fn bundle_id(app: &Path) -> Option<String> {
+        let out = Command::new("/usr/bin/plutil")
+            .args(["-extract", "CFBundleIdentifier", "raw", "-o", "-"])
+            .arg(app.join("Contents/Info.plist"))
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    pub fn validate_app_name(name: &str) -> Result<(), String> {
+        if name.is_empty()
+            || !name.ends_with(".app")
+            || name.starts_with('.')
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains("..")
+            || name.chars().any(|c| c.is_control())
+        {
+            return Err("Invalid application bundle name in update image".into());
+        }
+        Ok(())
+    }
+
+    fn verify_codesign(app: &Path) -> Result<(), String> {
+        let out = Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(app)
+            .output()
+            .map_err(|e| format!("Failed to verify application signature: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "Update bundle failed macOS code-signature verification: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(())
+    }
+
+    fn create_private_mount_dir() -> Result<PathBuf, String> {
+        use std::os::unix::fs::DirBuilderExt;
+        let base = std::env::temp_dir();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for attempt in 0..8u32 {
+            let candidate = base.join(format!("optixel-upd-{}-{}-{}", std::process::id(), nanos, attempt));
+            match fs::DirBuilder::new().mode(0o700).create(&candidate) {
+                Ok(()) => return Ok(candidate),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("Failed to create mount point: {e}")),
+            }
+        }
+        Err("Failed to allocate unique temporary mount directory".into())
+    }
+
+    struct Mount(PathBuf);
+    impl Drop for Mount {
+        fn drop(&mut self) {
+            let _ = Command::new("/usr/bin/hdiutil")
+                .args(["detach", "-quiet", "-force"])
+                .arg(&self.0)
+                .status();
+            let _ = fs::remove_dir(&self.0);
+        }
+    }
+
+    fn sh_quote(p: &Path) -> String {
+        format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"))
+    }
+
+    /// Shell script that atomically swaps `staged` into `target`, keeping a backup
+    /// until the swap succeeds.
+    fn swap_script(src: &Path, target: &Path) -> String {
+        let parent = target.parent().unwrap_or(Path::new("/Applications"));
+        let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let staged = parent.join(format!(".{name}.new"));
+        let backup = parent.join(format!(".{name}.old"));
+        let (s, t, st, bk) = (sh_quote(src), sh_quote(target), sh_quote(&staged), sh_quote(&backup));
+        format!(
+            "set -e; rm -rf {st} {bk}; /usr/bin/ditto {s} {st}; \
+             /usr/bin/xattr -dr com.apple.quarantine {st} 2>/dev/null || true; \
+             if [ -e {t} ]; then mv {t} {bk}; fi; \
+             if mv {st} {t}; then rm -rf {bk}; else [ -e {bk} ] && mv {bk} {t}; exit 1; fi"
+        )
+    }
+
+    /// Mount the DMG, copy the contained app over the installed one, unmount.
+    pub fn install_dmg(dmg: &Path) -> Result<PathBuf, String> {
+        let mount_dir = create_private_mount_dir()?;
+        let status = Command::new("/usr/bin/hdiutil")
+            .args(["attach", "-nobrowse", "-readonly", "-noautoopen", "-quiet", "-mountpoint"])
+            .arg(&mount_dir)
+            .arg(dmg)
+            .status()
+            .map_err(|e| format!("Failed to mount update image: {e}"))?;
+        if !status.success() {
+            let _ = fs::remove_dir(&mount_dir);
+            return Err("Failed to mount update disk image".into());
+        }
+        let mount = Mount(mount_dir);
+
+        let new_app = fs::read_dir(&mount.0)
+            .map_err(es)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| {
+                p.extension().and_then(|e| e.to_str()) == Some("app")
+                    && fs::symlink_metadata(p).map(|m| m.is_dir()).unwrap_or(false)
+            })
+            .ok_or("No application bundle found inside the update image")?;
+
+        let app_name = new_app
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("Invalid application bundle filename")?
+            .to_string();
+        validate_app_name(&app_name)?;
+
+        if bundle_id(&new_app).as_deref() != Some(BUNDLE_ID) {
+            return Err("Update image does not contain Optixel Studio (bundle identifier mismatch)".into());
+        }
+        verify_codesign(&new_app)?;
+
+        let target = target_bundle(&app_name);
+        if target.to_string_lossy().chars().any(|c| c.is_control()) {
+            return Err("Target application path contains invalid characters".into());
+        }
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            if meta.file_type().is_symlink() {
+                return Err(format!("Refusing to overwrite symlink at {}", target.display()));
+            }
+            if bundle_id(&target).as_deref() != Some(BUNDLE_ID) {
+                return Err(format!("Refusing to overwrite unrelated application at {}", target.display()));
+            }
+        }
+
+        let script = swap_script(&new_app, &target);
+        let ok = Command::new("/bin/sh")
+            .args(["-c", &script])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+        if !ok {
+            // Most likely a permissions problem (e.g. /Applications owned by root):
+            // retry once with the standard macOS administrator prompt.
+            let escaped = script.replace('\\', "\\\\").replace('"', "\\\"");
+            let apple = format!(
+                "do shell script \"{escaped}\" with administrator privileges with prompt \"Optixel Studio needs permission to install the update.\""
+            );
+            let out = Command::new("/usr/bin/osascript")
+                .args(["-e", &apple])
+                .output()
+                .map_err(|e| format!("Failed to request administrator privileges: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "Could not replace the installed application: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+        }
+
+        drop(mount);
+        let _ = fs::remove_file(dmg);
+        Ok(target)
+    }
+}
+
+/// Install a downloaded package without further user interaction where the
+/// platform allows it. Falls back to opening the installer otherwise.
+pub fn install_downloaded(path: &Path) -> Result<InstallResult, String> {
+    let (canon_path, ext) = verify_installer_path(path, &update_download_dir())?;
+
+    #[cfg(target_os = "macos")]
+    if ext == "dmg" {
+        let target = mac_install::install_dmg(&canon_path)?;
+        *INSTALLED_APP_PATH.lock().unwrap() = Some(target.clone());
+        return Ok(InstallResult {
+            installed: true,
+            restart_required: true,
+            app_path: Some(target.to_string_lossy().to_string()),
+            message: "Update installed. Restart Optixel Studio to start using the new version.".into(),
+        });
+    }
+
+    let _ = &ext;
+    launch_installer(&canon_path)?;
+    Ok(InstallResult {
+        installed: false,
+        restart_required: false,
+        app_path: None,
+        message: "Installer launched. Follow the prompts to complete the update.".into(),
+    })
 }
 
 /// Open/execute the downloaded package or installer according to the host platform.
@@ -709,7 +982,7 @@ pub async fn download_update(
                 .await
                 .map_err(|e| format!("Failed to download and install update: {e}"))?;
 
-            return Ok("Update downloaded and installed. Please restart Optixel Studio.".into());
+            return Ok("installed".into());
         }
     }
 
@@ -718,11 +991,40 @@ pub async fn download_update(
 }
 
 #[tauri::command(async)]
-pub fn install_update(path: String) -> Result<(), String> {
+pub fn install_update(path: String) -> Result<InstallResult, String> {
     if path == "installed" {
+        return Ok(InstallResult {
+            installed: true,
+            restart_required: true,
+            app_path: None,
+            message: "Update installed. Restart Optixel Studio to start using the new version.".into(),
+        });
+    }
+    install_downloaded(Path::new(&path))
+}
+
+/// Quit and relaunch the (freshly updated) application.
+#[tauri::command]
+pub fn restart_after_update(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if let Some(target) = INSTALLED_APP_PATH.lock().unwrap().clone() {
+        // Wait for this process to exit (up to 30s), then open the new bundle.
+        let pid = std::process::id();
+        let script = format!(
+            "i=0; while kill -0 {pid} 2>/dev/null && [ $i -lt 150 ]; do sleep 0.2; i=$((i+1)); done; /usr/bin/open -n \"$0\""
+        );
+        std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .arg(&target)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to schedule relaunch: {e}"))?;
+        app.exit(0);
         return Ok(());
     }
-    launch_installer(Path::new(&path))
+    app.restart();
 }
 
 #[tauri::command(async)]
@@ -892,5 +1194,37 @@ mod tests {
         assert!(validate_browser_url("file:///etc/passwd").is_err());
         assert!(validate_browser_url("https://example.com/?a=1&b=2").is_err()); // '&' blocked for shell/rundll32 safety
         assert!(validate_browser_url("https://example.com/a\nb").is_err());
+    }
+
+    #[test]
+    fn update_download_url_validation() {
+        assert!(validate_update_download_url(
+            "https://github.com/rcwkan/optixel-studio/releases/download/v0.4.2/Optixel.Studio_0.4.2_aarch64.dmg"
+        ).is_ok());
+        assert!(validate_update_download_url(
+            "https://updates.optixel.studio/v1/download/Optixel.Studio.dmg"
+        ).is_ok());
+        assert!(validate_update_download_url(
+            "http://github.com/rcwkan/optixel-studio/releases/download/v0.4.2/a.dmg"
+        ).is_err());
+        assert!(validate_update_download_url(
+            "https://user:pass@updates.optixel.studio/a.dmg"
+        ).is_err());
+        assert!(validate_update_download_url(
+            "https://github.com/rcwkan/optixel-studio/releases/download/../../evil/a.dmg"
+        ).is_err());
+        assert!(validate_update_download_url(
+            "https://evil.example.com/Optixel.Studio.dmg"
+        ).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_app_bundle_name_validation() {
+        assert!(mac_install::validate_app_name("Optixel Studio.app").is_ok());
+        assert!(mac_install::validate_app_name(".hidden.app").is_err());
+        assert!(mac_install::validate_app_name("../Evil.app").is_err());
+        assert!(mac_install::validate_app_name("Evil.sh").is_err());
+        assert!(mac_install::validate_app_name("Bad\nName.app").is_err());
     }
 }

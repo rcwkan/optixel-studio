@@ -318,6 +318,13 @@ export type UpdateInfo = {
   all_assets: ReleaseAsset[];
 };
 
+export type InstallResult = {
+  installed: boolean;
+  restart_required: boolean;
+  app_path?: string | null;
+  message: string;
+};
+
 export type DownloadProgress = {
   status: "downloading" | "completed" | "error";
   downloaded: number;
@@ -832,8 +839,10 @@ export const api = {
   /** Download an update installer asset with progress tracking and SHA-256 verification */
   downloadUpdate: (url: string, filename: string, expectedSha256?: string | null) =>
     invoke<string>("download_update", { url, filename, expectedSha256: expectedSha256 ?? null }),
-  /** Launch or open the downloaded update installer / package */
-  installUpdate: (path: string) => invoke<void>("install_update", { path }),
+  /** Install the downloaded update in place (macOS DMG) or launch the platform installer */
+  installUpdate: (path: string) => invoke<InstallResult>("install_update", { path }),
+  /** Quit and relaunch the freshly installed version */
+  restartAfterUpdate: () => invoke<void>("restart_after_update"),
   /** Find and group faces in photos not scanned yet (job "faces-scan") */
   facesScan: (ids?: number[]) => invoke<{ photos: number; faces: number; failed: number }>("faces_scan", { ids: ids ?? null }),
   people: () => invoke<Person[]>("faces_people"),

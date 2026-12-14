@@ -2092,6 +2092,7 @@ pub fn run() {
             updater::check_for_updates,
             updater::download_update,
             updater::install_update,
+            updater::restart_after_update,
             updater::open_external_url,
             updater::verify_license_key,
         ])

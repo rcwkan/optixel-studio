@@ -1,6 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useState } from "react";
-import { api, DownloadProgress, ReleaseAsset, size, UpdateInfo } from "./api";
+import { api, DownloadProgress, InstallResult, ReleaseAsset, size, UpdateInfo } from "./api";
 
 export function UpdateModal({
   info,
@@ -21,6 +21,9 @@ export function UpdateModal({
   const [activeAsset, setActiveAsset] = useState<string | null>(null);
   const [showAllAssets, setShowAllAssets] = useState(false);
   const [installError, setInstallError] = useState<string | null>(null);
+  const [installing, setInstalling] = useState(false);
+  const [installResult, setInstallResult] = useState<InstallResult | null>(null);
+  const [restarting, setRestarting] = useState(false);
 
   useEffect(() => {
     const unlisten = listen<DownloadProgress>("update-download-progress", (event) => {
@@ -41,9 +44,11 @@ export function UpdateModal({
     };
   }, []);
 
-  const handleDownload = async (asset: ReleaseAsset) => {
+  const handleDownload = async (asset: ReleaseAsset, autoInstall = false) => {
     try {
       setInstallError(null);
+      setInstallResult(null);
+      setDownloadedPath(null);
       setDownloading(true);
       setActiveAsset(asset.name);
       setDownloadProgress({
@@ -56,18 +61,32 @@ export function UpdateModal({
       const path = await api.downloadUpdate(asset.browser_download_url, asset.name, asset.sha256);
       setDownloadedPath(path);
       setDownloading(false);
+      if (autoInstall) await handleInstall(path);
     } catch (e: unknown) {
       setDownloading(false);
       setInstallError(e instanceof Error ? e.message : String(e));
     }
   };
 
-  const handleInstall = async () => {
-    if (!downloadedPath) return;
+  const handleInstall = async (path = downloadedPath) => {
+    if (!path) return;
     try {
       setInstallError(null);
-      await api.installUpdate(downloadedPath);
+      setInstalling(true);
+      setInstallResult(await api.installUpdate(path));
     } catch (e: unknown) {
+      setInstallError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setInstalling(false);
+    }
+  };
+
+  const handleRestart = async () => {
+    try {
+      setRestarting(true);
+      await api.restartAfterUpdate();
+    } catch (e: unknown) {
+      setRestarting(false);
       setInstallError(e instanceof Error ? e.message : String(e));
     }
   };
@@ -235,10 +254,10 @@ export function UpdateModal({
 
                     {!downloading && !downloadedPath && (
                       <button
-                        onClick={() => handleDownload(info.recommended_asset!)}
+                        onClick={() => handleDownload(info.recommended_asset!, true)}
                         className="rounded-lg bg-[var(--theme-accent,#0ea5e9)] hover:brightness-110 px-4 py-2 text-xs font-semibold text-[var(--theme-accent-contrast,#ffffff)] shadow-md transition-all cursor-pointer flex items-center gap-1.5"
                       >
-                        <span>⬇ Download {info.has_update ? "Update" : "Package"}</span>
+                        <span>⬇ {info.has_update ? "Download & Install" : "Download Package"}</span>
                       </button>
                     )}
                   </div>
@@ -264,18 +283,41 @@ export function UpdateModal({
                   )}
 
                   {/* Download Completed Actions */}
-                  {downloadedPath && (
+                  {downloadedPath && installing && (
+                    <div className="flex items-center gap-2 pt-2 border-t border-neutral-800 text-neutral-300 text-xs font-medium">
+                      <div className="h-4 w-4 animate-spin rounded-full border-2 border-neutral-600 border-t-[var(--theme-accent,#0ea5e9)]" />
+                      <span>Installing update…</span>
+                    </div>
+                  )}
+
+                  {downloadedPath && !installing && installResult?.restart_required && (
+                    <div className="flex flex-col gap-2 pt-2 border-t border-neutral-800">
+                      <div className="text-[var(--tint-emerald-text)] text-xs font-medium">✓ {installResult.message}</div>
+                      <div className="flex items-center gap-2 pt-1">
+                        <button
+                          onClick={handleRestart}
+                          disabled={restarting}
+                          className="rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 px-4 py-2 text-xs font-semibold text-white shadow-md transition-colors cursor-pointer flex items-center gap-1.5"
+                        >
+                          <span>{restarting ? "Restarting…" : "🔄 Restart Now"}</span>
+                        </button>
+                        <span className="text-[11px] text-neutral-500">or restart later — the new version is already installed.</span>
+                      </div>
+                    </div>
+                  )}
+
+                  {downloadedPath && !installing && !installResult?.restart_required && downloadedPath !== "installed" && (
                     <div className="flex flex-col gap-2 pt-2 border-t border-neutral-800">
                       <div className="flex items-center gap-2 text-[var(--tint-emerald-text)] text-xs font-medium">
-                        <span>✓ Downloaded & SHA-256 verified</span>
+                        <span>{installResult ? `✓ ${installResult.message}` : "✓ Downloaded & SHA-256 verified"}</span>
                         <span className="text-[11px] text-neutral-400 truncate">({downloadedPath})</span>
                       </div>
                       <div className="flex items-center gap-2 pt-1">
                         <button
-                          onClick={handleInstall}
+                          onClick={() => handleInstall()}
                           className="rounded-lg bg-emerald-600 hover:bg-emerald-500 px-4 py-2 text-xs font-semibold text-white shadow-md transition-colors cursor-pointer flex items-center gap-1.5"
                         >
-                          <span>🚀 Open / Run Installer</span>
+                          <span>{installError ? "Retry Install" : "🚀 Install Update"}</span>
                         </button>
                         <button
                           onClick={handleShowInFolder}
