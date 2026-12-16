@@ -38,10 +38,6 @@ export function CompareModal({
   const curGroup = groups[groupIndex] || groups[0];
   const curPhotos = curGroup?.photos || [];
 
-  if (!groups || groups.length === 0 || curPhotos.length === 0) {
-    return null;
-  }
-
   // Reset candidate indices when group changes
   useEffect(() => {
     setLeftIndex(0);
@@ -139,7 +135,7 @@ export function CompareModal({
     setPan({ x, y });
   };
 
-  if (!curGroup || !pA) {
+  if (!groups || groups.length === 0 || curPhotos.length === 0 || !curGroup || !pA) {
     return null;
   }
 

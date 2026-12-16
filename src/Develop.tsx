@@ -59,6 +59,9 @@ type Props = {
   visible?: boolean;
   photos: Photo[];
   workingPhotos: Photo[];
+  recentWorkingPhotos?: Photo[];
+  onClearRecentWorking?: () => void;
+  onRemoveRecentWorking?: (id: number) => void;
   active: Photo | null;
   selected: number[];
   setActive: (id: number) => void;
@@ -227,6 +230,9 @@ export function Develop(p: Props) {
   const scopeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [rawInfo, setRawInfo] = useState<RawInfo | null>(null);
   const [showAfOverlay, setShowAfOverlay] = useState(false);
+  const [angleGuideH, setAngleGuideH] = useState(true);
+  const [angleGuideV, setAngleGuideV] = useState(false);
+  const [adjustingAngle, setAdjustingAngle] = useState(false);
   const [focusPeaking, setFocusPeaking] = useState<FocusPeakingResult | null>(null);
   const [showFocusPeaking, setShowFocusPeaking] = useState(false);
   /** spot heal radius, % of the long edge */
@@ -1655,6 +1661,43 @@ export function Develop(p: Props) {
           ))}
         </div>
       )}
+      {adjustingAngle && (angleGuideH || angleGuideV) && !showBefore && (
+        <svg
+          viewBox="0 0 1 1"
+          preserveAspectRatio="none"
+          className="pointer-events-none absolute inset-0 z-10 h-full w-full"
+          style={{ filter: "drop-shadow(0 0 1px rgba(0,0,0,0.85))" }}
+        >
+          {angleGuideH &&
+            [1, 2, 3, 4, 5, 6, 7].map((i) => (
+              <line
+                key={`h${i}`}
+                x1={0}
+                y1={i / 8}
+                x2={1}
+                y2={i / 8}
+                stroke="rgba(255,255,255,0.75)"
+                strokeWidth={1}
+                strokeDasharray="2 3"
+                vectorEffect="non-scaling-stroke"
+              />
+            ))}
+          {angleGuideV &&
+            [1, 2, 3, 4, 5, 6, 7].map((i) => (
+              <line
+                key={`v${i}`}
+                x1={i / 8}
+                y1={0}
+                x2={i / 8}
+                y2={1}
+                stroke="rgba(255,255,255,0.75)"
+                strokeWidth={1}
+                strokeDasharray="2 3"
+                vectorEffect="non-scaling-stroke"
+              />
+            ))}
+        </svg>
+      )}
       {mask && handlesOn && !showBefore && tool !== "crop" && (
         <svg className="pointer-events-none absolute inset-0 h-full w-full overflow-visible" style={{ filter: "drop-shadow(0 0 1px #000)" }}>
           {mask.components.map((c, ci) =>
@@ -1790,6 +1833,73 @@ export function Develop(p: Props) {
               </Btn>
             </div>
           </div>
+        </Panel>
+        <Panel
+          title="Working history"
+          right={
+            (p.recentWorkingPhotos?.length ?? 0) > 0 && p.onClearRecentWorking ? (
+              <button
+                type="button"
+                title="Clear all working history"
+                className="text-[10px] font-normal normal-case text-rose-400/80 hover:text-rose-300"
+                onClick={p.onClearRecentWorking}
+              >
+                Clear all
+              </button>
+            ) : undefined
+          }
+        >
+          {!p.recentWorkingPhotos || p.recentWorkingPhotos.length === 0 ? (
+            <p className="text-[10px] text-neutral-500">Photos you open in Develop will appear here.</p>
+          ) : (
+            <div className="max-h-64 space-y-1 overflow-y-auto">
+              {p.recentWorkingPhotos.map((wp) => {
+                const isCur = wp.id === id;
+                const isOpen = p.workingPhotos.some((w) => w.id === wp.id);
+                return (
+                  <div
+                    key={wp.id}
+                    onClick={() => p.setActive(wp.id)}
+                    title={`${wp.filename}${wp.copy_name ? ` (${wp.copy_name})` : ""}`}
+                    className={`group flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 text-[11px] ${
+                      isCur ? "bg-neutral-700 text-white" : "text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200"
+                    }`}
+                  >
+                    <img
+                      src={thumbUrl(wp)}
+                      alt=""
+                      draggable={false}
+                      className="h-7 w-7 shrink-0 rounded-xs object-cover bg-neutral-950"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate font-medium">{wp.filename}</div>
+                      {wp.copy_name && <div className="truncate text-[10px] text-sky-400">{wp.copy_name}</div>}
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      {isCur ? (
+                        <span className="text-[9px] text-sky-300">now</span>
+                      ) : isOpen ? (
+                        <span className="text-[9px] text-neutral-400">open</span>
+                      ) : null}
+                      {p.onRemoveRecentWorking && (
+                        <button
+                          type="button"
+                          title="Remove from working history"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            p.onRemoveRecentWorking?.(wp.id);
+                          }}
+                          className="flex h-3.5 w-3.5 items-center justify-center rounded text-[10px] font-bold text-red-500 opacity-60 transition-all hover:bg-red-950/60 hover:text-red-400 hover:opacity-100 group-hover:opacity-100"
+                        >
+                          ✕
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </Panel>
         {dev && dev.ai_provenance_log.length > 0 && (
           <Panel title="AI provenance" open={false}>
@@ -1937,123 +2047,150 @@ export function Develop(p: Props) {
           </div>
         )}
 
-        <div className="flex items-center gap-2 border-b border-neutral-800 bg-neutral-900 px-3 py-1.5 text-[11px]">
-          <span className="truncate text-neutral-300">
-            {p.active.filename}
-            {p.active.copy_name ? ` · ${p.active.copy_name}` : ""}
-          </span>
-          <span className="text-neutral-500">{[p.active.camera, p.active.iso && `ISO ${p.active.iso}`, p.active.shutter && `${p.active.shutter}s`, p.active.aperture && `f/${p.active.aperture}`].filter(Boolean).join(" · ")}</span>
-          <span className="ml-auto flex gap-1">
-            {tool === "swatch" || tool === "maskcolor" ? <span className="px-2 py-1 text-amber-300">Click the photo to sample a colour (Esc cancels)</span> : null}
-            {tool === "select" ? (
-              <span className="px-2 py-1 text-violet-300">{picking ? "✦ Finding the object…" : mask ? "Click another object to select it · ⌥-click to subtract · Esc when done" : "Click an object to select it"}</span>
-            ) : null}
-            {tool === "guides" ? <span className="px-2 py-1 text-amber-300">Drag along lines that should be vertical or horizontal ({dev?.transform.guides.length ?? 0}/4) · Esc when done</span> : null}
-            {tool === "remove" ? <span className="px-2 py-1 text-rose-300">Paint over the object to remove: drag to paint, then check the red area · Esc cancels</span> : null}
-            {tool === "spot" ? <span className="px-2 py-1 text-sky-300">{picking ? "Healing…" : "Click a spot to heal it · Esc when done"}</span> : null}
-            {(proof.gamut || proof.clipping) && (
-              <Btn active onClick={() => setProof({ ...proof, gamut: null, clipping: false })} title="Soft-proofing overlays are on; click to turn them off">
-                {[proof.gamut && `Gamut ${proof.gamut}`, proof.clipping && "Clipping"].filter(Boolean).join(" · ")} ✕
-              </Btn>
-            )}
-            <Btn active={tool === "select"} onClick={() => setTool(tool === "select" ? "none" : "select")} title="AI Select (S): click objects to select them with the AI; then every panel tunes only the selection">
-              ✦ Select
-            </Btn>
-            {rawInfo && rawInfo.af_points.length > 0 && (
-              <Btn
-                active={showAfOverlay}
-                onClick={() => setShowAfOverlay(!showAfOverlay)}
-                title="Show active autofocus points & Eye-AF boxes decoded from camera MakerNotes"
-              >
-                ⌖ AF ({rawInfo.af_points.filter((a) => a.active).length})
-              </Btn>
-            )}
-            <Btn
-              active={showFocusPeaking}
-              onClick={() => setShowFocusPeaking(!showFocusPeaking)}
-              title="Toggle C++ Focus-Peaking & Blink / EAR overlay"
-            >
-              ◉ Peaking
-            </Btn>
-            <Btn
-              active={before && compareMode === "off"}
-              onClick={() => {
-                if (compareMode !== "off") setCompareMode("off");
-                setBefore(!before);
-              }}
-              title="Before / after toggle (\)"
-            >
-              Before
-            </Btn>
-            <div className="flex items-center rounded border border-neutral-700/80 bg-neutral-800/80 p-0.5">
-              <button
-                className={`flex items-center gap-1 rounded px-2 py-0.5 text-xs font-medium transition ${compareMode === "side-by-side"
-                  ? "bg-sky-600 text-white shadow-xs"
-                  : "text-neutral-300 hover:bg-neutral-700 hover:text-white"
-                  }`}
-                onClick={() => setCompareMode((m) => (m === "side-by-side" ? "off" : "side-by-side"))}
-                title="Side-by-side Before & After comparison (Y)"
-              >
-                <span>⧉</span>
-                <span>Side by Side</span>
-              </button>
-              <button
-                className={`flex items-center gap-1 rounded px-2 py-0.5 text-xs font-medium transition ${compareMode === "split"
-                  ? "bg-sky-600 text-white shadow-xs"
-                  : "text-neutral-300 hover:bg-neutral-700 hover:text-white"
-                  }`}
-                onClick={() => setCompareMode((m) => (m === "split" ? "off" : "split"))}
-                title="Interactive split-view wipe Before & After (U)"
-              >
-                <span>◧</span>
-                <span>Split View</span>
-              </button>
-              {compareMode !== "off" && (
-                <div className="ml-1 flex items-center gap-0.5 border-l border-neutral-700 pl-1">
-                  <button
-                    className={`rounded px-1.5 py-0.5 text-xs transition ${compareOrientation === "horizontal"
-                      ? "bg-neutral-700 text-sky-400 font-semibold"
-                      : "text-neutral-400 hover:text-white"
-                      }`}
-                    onClick={() => setCompareOrientation("horizontal")}
-                    title={
-                      compareMode === "side-by-side"
-                        ? "Side-by-side: Left & Right (⌥Y)"
-                        : "Split View: Vertical wipe line (⌥Y)"
-                    }
+        {(() => {
+          const tbBtn = "inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap px-2 py-0";
+          const activeHint =
+            tool === "swatch" || tool === "maskcolor" ? (
+              <span className="text-amber-300">Click the photo to sample a colour · Esc cancels</span>
+            ) : tool === "select" ? (
+              <span className="text-violet-300">
+                {picking ? "✦ Finding the object…" : mask ? "Click another object to select it · ⌥-click to subtract · Esc when done" : "Click an object to select it"}
+              </span>
+            ) : tool === "guides" ? (
+              <span className="text-amber-300">Drag along lines that should be vertical or horizontal ({dev?.transform.guides.length ?? 0}/4) · Esc when done</span>
+            ) : tool === "remove" ? (
+              <span className="text-rose-300">Paint over the object to remove: drag to paint, then check the red area · Esc cancels</span>
+            ) : tool === "spot" ? (
+              <span className="text-sky-300">{picking ? "Healing…" : "Click a spot to heal it · Esc when done"}</span>
+            ) : null;
+          return (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-b border-neutral-800 bg-neutral-900 px-3 py-1.5 text-[11px]">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="truncate font-medium text-neutral-200">
+                    {p.active.filename}
+                    {p.active.copy_name ? ` · ${p.active.copy_name}` : ""}
+                  </span>
+                  <span className="shrink-0 whitespace-nowrap text-neutral-500">
+                    {[p.active.camera, p.active.iso && `ISO ${p.active.iso}`, p.active.shutter && `${p.active.shutter}s`, p.active.aperture && `f/${p.active.aperture}`].filter(Boolean).join(" · ")}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(proof.gamut || proof.clipping) && (
+                    <Btn className={tbBtn} active onClick={() => setProof({ ...proof, gamut: null, clipping: false })} title="Soft-proofing overlays are on; click to turn them off">
+                      {[proof.gamut && `Gamut ${proof.gamut}`, proof.clipping && "Clipping"].filter(Boolean).join(" · ")} ✕
+                    </Btn>
+                  )}
+                  <Btn className={tbBtn} active={tool === "select"} onClick={() => setTool(tool === "select" ? "none" : "select")} title="AI Select (S): click objects to select them with the AI; then every panel tunes only the selection">
+                    ✦ Select
+                  </Btn>
+                  {rawInfo && rawInfo.af_points.length > 0 && (
+                    <Btn
+                      className={tbBtn}
+                      active={showAfOverlay}
+                      onClick={() => setShowAfOverlay(!showAfOverlay)}
+                      title="Show active autofocus points & Eye-AF boxes decoded from camera MakerNotes"
+                    >
+                      ⌖ AF ({rawInfo.af_points.filter((a) => a.active).length})
+                    </Btn>
+                  )}
+                  <Btn
+                    className={tbBtn}
+                    active={showFocusPeaking}
+                    onClick={() => setShowFocusPeaking(!showFocusPeaking)}
+                    title="Toggle C++ Focus-Peaking & Blink / EAR overlay"
                   >
-                    ⬌ {compareMode === "side-by-side" ? "Side" : "Vertical"}
-                  </button>
-                  <button
-                    className={`rounded px-1.5 py-0.5 text-xs transition ${compareOrientation === "vertical"
-                      ? "bg-neutral-700 text-sky-400 font-semibold"
-                      : "text-neutral-400 hover:text-white"
-                      }`}
-                    onClick={() => setCompareOrientation("vertical")}
-                    title={
-                      compareMode === "side-by-side"
-                        ? "Side-by-side: Top & Bottom (⌥Y)"
-                        : "Split View: Horizontal wipe line (⌥Y)"
-                    }
+                    ◉ Peaking
+                  </Btn>
+                  <Btn
+                    className={tbBtn}
+                    active={before && compareMode === "off"}
+                    onClick={() => {
+                      if (compareMode !== "off") setCompareMode("off");
+                      setBefore(!before);
+                    }}
+                    title="Before / after toggle (\)"
                   >
-                    ⬍ {compareMode === "side-by-side" ? "Stack" : "Horizontal"}
-                  </button>
+                    Before
+                  </Btn>
+                  <div className="flex h-7 shrink-0 items-center rounded border border-neutral-700/80 bg-neutral-800/80 p-0.5">
+                    <button
+                      className={`flex h-full items-center gap-1 whitespace-nowrap rounded px-2 text-[11px] font-medium transition ${compareMode === "side-by-side"
+                        ? "bg-sky-600 text-white shadow-xs"
+                        : "text-neutral-300 hover:bg-neutral-700 hover:text-white"
+                        }`}
+                      onClick={() => setCompareMode((m) => (m === "side-by-side" ? "off" : "side-by-side"))}
+                      title="Side-by-side Before & After comparison (Y)"
+                    >
+                      <span>⧉</span>
+                      <span>Side</span>
+                    </button>
+                    <button
+                      className={`flex h-full items-center gap-1 whitespace-nowrap rounded px-2 text-[11px] font-medium transition ${compareMode === "split"
+                        ? "bg-sky-600 text-white shadow-xs"
+                        : "text-neutral-300 hover:bg-neutral-700 hover:text-white"
+                        }`}
+                      onClick={() => setCompareMode((m) => (m === "split" ? "off" : "split"))}
+                      title="Interactive split-view wipe Before & After (U)"
+                    >
+                      <span>◧</span>
+                      <span>Split</span>
+                    </button>
+                    {compareMode !== "off" && (
+                      <div className="ml-1 flex h-full items-center gap-0.5 border-l border-neutral-700 pl-1">
+                        <button
+                          className={`h-full whitespace-nowrap rounded px-1.5 text-[11px] transition ${compareOrientation === "horizontal"
+                            ? "bg-neutral-700 text-sky-400 font-semibold"
+                            : "text-neutral-400 hover:text-white"
+                            }`}
+                          onClick={() => setCompareOrientation("horizontal")}
+                          title={
+                            compareMode === "side-by-side"
+                              ? "Side-by-side: Left & Right (⌥Y)"
+                              : "Split View: Vertical wipe line (⌥Y)"
+                          }
+                        >
+                          ⬌ {compareMode === "side-by-side" ? "Side" : "Vertical"}
+                        </button>
+                        <button
+                          className={`h-full whitespace-nowrap rounded px-1.5 text-[11px] transition ${compareOrientation === "vertical"
+                            ? "bg-neutral-700 text-sky-400 font-semibold"
+                            : "text-neutral-400 hover:text-white"
+                            }`}
+                          onClick={() => setCompareOrientation("vertical")}
+                          title={
+                            compareMode === "side-by-side"
+                              ? "Side-by-side: Top & Bottom (⌥Y)"
+                              : "Split View: Horizontal wipe line (⌥Y)"
+                          }
+                        >
+                          ⬍ {compareMode === "side-by-side" ? "Stack" : "Horizontal"}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  <Btn className={tbBtn} active={tool === "crop"} onClick={toggleCrop} title="Crop & straighten (R)">
+                    Crop
+                  </Btn>
+                  <span className="mx-0.5 h-4 w-px shrink-0 bg-neutral-800" aria-hidden />
+                  <Btn
+                    onClick={openSaveAsNewDialog}
+                    title="Save this edit as a new photo in the catalog (virtual copy)"
+                    className={`${tbBtn} border border-sky-700/60 bg-sky-950/50 text-sky-200 hover:border-sky-500 hover:bg-sky-900/80 hover:text-white`}
+                  >
+                    ＋ Save copy
+                  </Btn>
+                  <Btn className={tbBtn} onClick={p.onExport}>Export…</Btn>
+                </div>
+              </div>
+              {activeHint && (
+                <div className="border-b border-neutral-800/80 bg-neutral-950/70 px-3 py-1 text-[11px]">
+                  {activeHint}
                 </div>
               )}
-            </div>
-            <Btn active={tool === "crop"} onClick={toggleCrop} title="Crop & straighten (R)">
-              Crop
-            </Btn>
-            <Btn
-              onClick={openSaveAsNewDialog}
-              title="Save this edit as a new photo in the catalog (virtual copy)"
-              className="border border-sky-700/60 bg-sky-950/50 text-sky-200 hover:border-sky-500 hover:bg-sky-900/80 hover:text-white"
-            >
-              ＋ Save as new photo
-            </Btn>
-            <Btn onClick={p.onExport}>Export…</Btn>
-          </span>
-        </div>
+            </>
+          );
+        })()}
 
         <div
           ref={boxRef}
@@ -2855,7 +2992,23 @@ export function Develop(p: Props) {
                   ⇵ Flip V
                 </Btn>
               </div>
-              {W.S("Angle", ["crop", "angle"], -45, 45, { step: 0.1, digits: 1 })}
+              {W.S("Angle", ["crop", "angle"], -45, 45, {
+                step: 0.1,
+                digits: 1,
+                onAdjustStart: () => setAdjustingAngle(true),
+                onAdjustEnd: () => setAdjustingAngle(false),
+              })}
+              <div className="mt-1 mb-1 flex items-center gap-3 text-[11px] text-neutral-400">
+                <span className="text-neutral-500">Guides</span>
+                <label className="flex cursor-pointer items-center gap-1 select-none hover:text-neutral-200">
+                  <input type="checkbox" checked={angleGuideH} onChange={(e) => setAngleGuideH(e.target.checked)} />
+                  Horizontal
+                </label>
+                <label className="flex cursor-pointer items-center gap-1 select-none hover:text-neutral-200">
+                  <input type="checkbox" checked={angleGuideV} onChange={(e) => setAngleGuideV(e.target.checked)} />
+                  Vertical
+                </label>
+              </div>
               <Btn className="mt-1" active={tool === "crop"} onClick={() => setTool(tool === "crop" ? "none" : "crop")}>
                 {tool === "crop" ? "Done (R)" : "Edit crop (R)"}
               </Btn>

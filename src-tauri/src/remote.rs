@@ -47,12 +47,27 @@ pub(crate) fn agent() -> ureq::Agent {
         .into()
 }
 
+fn format_http_error(what: &str, status: u16, body: &str) -> String {
+    let detail = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| match v.get("message") {
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Some(Value::Array(arr)) => {
+                let parts: Vec<&str> = arr.iter().filter_map(|x| x.as_str()).filter(|s| !s.trim().is_empty()).collect();
+                if parts.is_empty() { None } else { Some(parts.join("; ")) }
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| body.trim().chars().take(300).collect::<String>());
+    format!("{what} returned HTTP {status}: {detail}")
+}
+
 pub(crate) fn json_of(what: &str, reply: Reply) -> Result<Value, String> {
     let mut r = reply.map_err(|e| format!("{what}: {e}"))?;
     let status = r.status().as_u16();
     let body = r.body_mut().read_to_string().map_err(es)?;
     if status >= 400 {
-        return Err(format!("{what} returned HTTP {status}: {}", body.chars().take(300).collect::<String>()));
+        return Err(format_http_error(what, status, &body));
     }
     if body.trim().is_empty() {
         return Ok(Value::Null); // 204 No Content
@@ -1139,6 +1154,24 @@ mod tests {
         assert_eq!(save_ext("IMG_1.HEIC", "image/jpeg; charset=binary").as_deref(), Some("jpg"));
         assert_eq!(save_ext("IMG_1.HEIC", "image/heic"), None);
         assert_eq!(save_ext("clip.mp4", "video/mp4"), None);
+    }
+
+    #[test]
+    fn format_http_error_extracts_immich_json_message() {
+        let json_body = r#"{"message":"Missing required permission: stack.create","error":"Forbidden","statusCode":403}"#;
+        assert_eq!(
+            format_http_error("Immich", 403, json_body),
+            "Immich returned HTTP 403: Missing required permission: stack.create"
+        );
+        let arr_body = r#"{"message":["first","second"],"error":"Bad Request","statusCode":400}"#;
+        assert_eq!(
+            format_http_error("Immich", 400, arr_body),
+            "Immich returned HTTP 400: first; second"
+        );
+        assert_eq!(
+            format_http_error("Immich", 502, "  bad gateway  "),
+            "Immich returned HTTP 502: bad gateway"
+        );
     }
 
     #[test]

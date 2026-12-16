@@ -15,6 +15,8 @@ import { People } from "./People";
 import { applyTheme, getStoredTheme } from "./theme";
 
 const SORT_KEY = "optixel:sort";
+const DEVELOP_RECENT_KEY = "optixel.developRecentIds";
+const MAX_DEVELOP_RECENT = 30;
 const SORT_FIELDS: SortBy[] = ["captured_at", "filename", "rating", "imported_at", "edited_at", "camera"];
 function loadSortPref(): { sort_by: SortBy; sort_dir: SortDir } {
   try {
@@ -89,6 +91,18 @@ export default function App() {
   const [workingIds, setWorkingIds] = useState<number[]>([]);
   const [developId, setDevelopId] = useState<number | null>(null);
   const [workingPhotosMap, setWorkingPhotosMap] = useState<Record<number, Photo>>({});
+  const [recentDevelopIds, setRecentDevelopIds] = useState<number[]>(() => {
+    try {
+      const raw = localStorage.getItem(DEVELOP_RECENT_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((x): x is number => typeof x === "number").slice(0, MAX_DEVELOP_RECENT) : [];
+    } catch {
+      return [];
+    }
+  });
+  const recentFetchedRef = useRef<Set<number>>(new Set());
+  const workingPhotosMapRef = useRef(workingPhotosMap);
+  workingPhotosMapRef.current = workingPhotosMap;
   const [aiTasks, setAiTasks] = useState<Record<number, AiTaskState>>({});
   const [initialLoading, setInitialLoading] = useState(true);
 
@@ -326,10 +340,48 @@ export default function App() {
   const workingPhotos = workingIds
     .map((id) => photos.find((p) => p.id === id) ?? workingPhotosMap[id])
     .filter((p): p is Photo => Boolean(p));
+  const recentDevelopPhotos = recentDevelopIds
+    .map((id) => photos.find((p) => p.id === id) ?? workingPhotosMap[id])
+    .filter((p): p is Photo => Boolean(p));
   const developActive =
     (developId != null ? workingPhotos.find((p) => p.id === developId) ?? photos.find((p) => p.id === developId) ?? workingPhotosMap[developId] : null) ??
     workingPhotos[0] ??
     active;
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(DEVELOP_RECENT_KEY, JSON.stringify(recentDevelopIds));
+    } catch {
+      /* ignore storage write failures */
+    }
+  }, [recentDevelopIds]);
+
+  useEffect(() => {
+    if (module !== "develop" || developId == null) return;
+    setRecentDevelopIds((prev) => [developId, ...prev.filter((x) => x !== developId)].slice(0, MAX_DEVELOP_RECENT));
+  }, [module, developId]);
+
+  useEffect(() => {
+    if (initialLoading) return;
+    for (const rid of recentDevelopIds) {
+      if (photos.some((p) => p.id === rid) || workingPhotosMapRef.current[rid] || recentFetchedRef.current.has(rid)) {
+        continue;
+      }
+      recentFetchedRef.current.add(rid);
+      void api.photo(rid).then(
+        (ph) => {
+          if (ph) {
+            setWorkingPhotosMap((prev) => ({ ...prev, [rid]: ph }));
+          } else {
+            setRecentDevelopIds((prev) => prev.filter((x) => x !== rid));
+          }
+        },
+        () => {
+          recentFetchedRef.current.delete(rid);
+        },
+      );
+    }
+  }, [initialLoading, recentDevelopIds, photos]);
   const busyAiIds = Object.entries(aiTasks)
     .filter(([, t]) => t.busy)
     .map(([id]) => Number(id));
@@ -505,6 +557,14 @@ export default function App() {
         }
         return next;
       });
+      setRecentDevelopIds((prev) => {
+        const front = focusTarget != null ? [focusTarget, ...valid.filter((id) => id !== focusTarget)] : valid;
+        const next: number[] = [];
+        for (const id of [...front, ...prev]) {
+          if (!next.includes(id)) next.push(id);
+        }
+        return next.slice(0, MAX_DEVELOP_RECENT);
+      });
       for (const id of valid) {
         const found = photos.find((p) => p.id === id);
         if (found) {
@@ -534,11 +594,11 @@ export default function App() {
           : activeId != null
             ? [activeId]
             : [];
-    const primary = targetId ?? activeId ?? toAdd[0] ?? developId;
+    const primary = targetId ?? activeId ?? toAdd[0] ?? developId ?? recentDevelopPhotos[0]?.id ?? null;
     if (toAdd.length) {
       addWorkingImages(toAdd, primary ?? undefined);
     } else if (primary != null) {
-      setDevelopId(primary);
+      addWorkingImages([primary], primary);
     }
     setModule("develop");
   };
@@ -880,6 +940,7 @@ export default function App() {
       setStatus(`Moved ${n} photo(s) to Bin`);
       setSelected((prev) => prev.filter((id) => !ids.includes(id)));
       setWorkingIds((prev) => prev.filter((id) => !ids.includes(id)));
+      setRecentDevelopIds((prev) => prev.filter((id) => !ids.includes(id)));
       if (developId && ids.includes(developId)) setDevelopId(null);
       if (activeId && ids.includes(activeId)) setActiveId(null);
       await reload();
@@ -920,6 +981,7 @@ export default function App() {
       setStatus(`Permanently deleted ${n} photo(s)`);
       setSelected([]);
       setWorkingIds((prev) => prev.filter((id) => !ids.includes(id)));
+      setRecentDevelopIds((prev) => prev.filter((id) => !ids.includes(id)));
       if (developId && ids.includes(developId)) setDevelopId(null);
       setActiveId(null);
       await reload();
@@ -955,11 +1017,12 @@ export default function App() {
     await api.remove(ids);
     setSelected([]);
     setWorkingIds((prev) => prev.filter((id) => !ids.includes(id)));
+    setRecentDevelopIds((prev) => prev.filter((id) => !ids.includes(id)));
     if (developId && ids.includes(developId)) setDevelopId(null);
     setActiveId(null);
   };
 
-  const canDevelop = Boolean(active || workingPhotos.length > 0 || developActive);
+  const canDevelop = Boolean(active || workingPhotos.length > 0 || developActive || recentDevelopPhotos.length > 0);
 
   const keys = useRef<(e: KeyboardEvent) => void>(() => { });
   keys.current = (e) => {
@@ -1296,6 +1359,9 @@ export default function App() {
             visible={module === "develop"}
             photos={photos}
             workingPhotos={workingPhotos}
+            recentWorkingPhotos={recentDevelopPhotos}
+            onClearRecentWorking={() => setRecentDevelopIds([])}
+            onRemoveRecentWorking={(rid) => setRecentDevelopIds((prev) => prev.filter((x) => x !== rid))}
             active={developActive}
             selected={selected}
             setActive={focusDevelop}

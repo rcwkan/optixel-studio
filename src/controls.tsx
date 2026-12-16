@@ -14,11 +14,17 @@ type SliderProps = {
   track?: string;
   format?: (v: number) => string;
   onChange: (v: number) => void;
+  onAdjustStart?: () => void;
+  onAdjustEnd?: () => void;
 };
 
-export function Slider({ label, value, min, max, step = 1, def, digits = 0, log, track, format, onChange }: SliderProps) {
+const ADJUST_KEYS = new Set(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"]);
+
+export function Slider({ label, value, min, max, step = 1, def, digits = 0, log, track, format, onChange, onAdjustStart, onAdjustEnd }: SliderProps) {
   const toUi = (v: number) => (log ? (Math.log(v / min) / Math.log(max / min)) * 1000 : v);
   const fromUi = (u: number) => (log ? Math.round((min * (max / min) ** (u / 1000)) / 10) * 10 : u);
+  const cleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => cleanupRef.current?.(), []);
   return (
     <div className="flex items-center gap-2 py-[3px] text-[11px]" onDoubleClick={() => onChange(def)} title="Double-click to reset">
       <span className="w-[86px] shrink-0 truncate text-neutral-400">{label}</span>
@@ -30,6 +36,28 @@ export function Slider({ label, value, min, max, step = 1, def, digits = 0, log,
         step={log ? 1 : step}
         value={toUi(value)}
         onChange={(e) => onChange(fromUi(+e.target.value))}
+        onPointerDown={() => {
+          if (!onAdjustStart && !onAdjustEnd) return;
+          cleanupRef.current?.();
+          onAdjustStart?.();
+          const finish = () => {
+            window.removeEventListener("pointerup", finish);
+            window.removeEventListener("pointercancel", finish);
+            cleanupRef.current = null;
+            onAdjustEnd?.();
+          };
+          window.addEventListener("pointerup", finish);
+          window.addEventListener("pointercancel", finish);
+          cleanupRef.current = () => {
+            window.removeEventListener("pointerup", finish);
+            window.removeEventListener("pointercancel", finish);
+          };
+        }}
+        onKeyDown={(e) => {
+          if (ADJUST_KEYS.has(e.key)) onAdjustStart?.();
+        }}
+        onKeyUp={() => onAdjustEnd?.()}
+        onBlur={() => onAdjustEnd?.()}
       />
       <span className={`w-11 text-right tabular-nums ${value === def ? "text-neutral-500" : "text-neutral-200"}`}>
         {format ? format(value) : `${value > 0 && min < 0 ? "+" : ""}${value.toFixed(digits)}`}
