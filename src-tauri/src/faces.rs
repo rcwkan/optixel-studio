@@ -11,12 +11,15 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf, sync::{Arc, Mutex}};
 
+pub const FREE_MODEL_ID: &str = "legacy-arcface";
+
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS people (
   id INTEGER PRIMARY KEY,
   name TEXT NOT NULL DEFAULT '',
   hidden INTEGER NOT NULL DEFAULT 0,
-  cover_face INTEGER
+  cover_face INTEGER,
+  model_id TEXT NOT NULL DEFAULT 'legacy-arcface'
 );
 CREATE TABLE IF NOT EXISTS faces (
   id INTEGER PRIMARY KEY,
@@ -24,15 +27,73 @@ CREATE TABLE IF NOT EXISTS faces (
   person_id INTEGER REFERENCES people(id) ON DELETE SET NULL,
   x REAL NOT NULL, y REAL NOT NULL, w REAL NOT NULL, h REAL NOT NULL,
   score REAL NOT NULL,
-  embedding BLOB NOT NULL
+  embedding BLOB NOT NULL,
+  model_id TEXT NOT NULL DEFAULT 'legacy-arcface'
 );
 CREATE INDEX IF NOT EXISTS faces_photo ON faces(photo_id);
 CREATE INDEX IF NOT EXISTS faces_person ON faces(person_id);
 CREATE TABLE IF NOT EXISTS face_scans (
-  photo_id INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
-  faces INTEGER NOT NULL
+  photo_id INTEGER NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+  model_id TEXT NOT NULL DEFAULT 'legacy-arcface',
+  faces INTEGER NOT NULL,
+  PRIMARY KEY (photo_id, model_id)
 );
 ";
+
+fn has_col(c: &Connection, table: &str, col: &str) -> bool {
+    c.prepare(&format!("PRAGMA table_info({table})"))
+        .and_then(|mut st| {
+            let rows = st.query_map([], |r| r.get::<_, String>(1))?;
+            Ok(rows.flatten().any(|n| n == col))
+        })
+        .unwrap_or(false)
+}
+
+/// Upgrade legacy single-index People tables to per-model indexes without losing any previous faces or names.
+pub fn migrate_schema(c: &Connection) -> Result<(), String> {
+    if !has_col(c, "people", "model_id") {
+        let _ = c.execute("ALTER TABLE people ADD COLUMN model_id TEXT NOT NULL DEFAULT ''", []);
+    }
+    if !has_col(c, "faces", "model_id") {
+        let _ = c.execute("ALTER TABLE faces ADD COLUMN model_id TEXT NOT NULL DEFAULT ''", []);
+    }
+    let _ = c.execute(
+        "UPDATE faces SET person_id = NULL WHERE person_id IS NOT NULL AND person_id NOT IN (SELECT id FROM people)",
+        [],
+    );
+
+    if !has_col(c, "face_scans", "model_id") {
+        c.execute("UPDATE people SET model_id = ? WHERE model_id = ''", [FREE_MODEL_ID])
+            .map_err(es)?;
+        c.execute("UPDATE faces SET model_id = ? WHERE model_id = ''", [FREE_MODEL_ID])
+            .map_err(es)?;
+        c.execute_batch(
+            "ALTER TABLE face_scans RENAME TO face_scans_legacy;
+             CREATE TABLE face_scans (
+               photo_id INTEGER NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+               model_id TEXT NOT NULL DEFAULT 'legacy-arcface',
+               faces INTEGER NOT NULL,
+               PRIMARY KEY (photo_id, model_id)
+             );",
+        )
+        .map_err(es)?;
+        c.execute(
+            "INSERT OR IGNORE INTO face_scans (photo_id, model_id, faces)
+             SELECT photo_id, ?, faces FROM face_scans_legacy WHERE photo_id IN (SELECT id FROM photos)",
+            [FREE_MODEL_ID],
+        )
+        .map_err(es)?;
+        c.execute_batch("DROP TABLE IF EXISTS face_scans_legacy;")
+            .map_err(es)?;
+    }
+
+    let _ = c.execute("UPDATE people SET model_id = ? WHERE model_id = ''", [FREE_MODEL_ID]);
+    let _ = c.execute("UPDATE faces SET model_id = ? WHERE model_id = ''", [FREE_MODEL_ID]);
+    let _ = c.execute("UPDATE face_scans SET model_id = ? WHERE model_id = ''", [FREE_MODEL_ID]);
+    let _ = c.execute("CREATE INDEX IF NOT EXISTS faces_model ON faces(model_id, person_id)", []);
+    let _ = c.execute("CREATE INDEX IF NOT EXISTS people_model ON people(model_id)", []);
+    Ok(())
+}
 
 /// Cosine similarity to a person's mean vector above which a face is that person.
 /// ponytail: one global threshold; raise it if different people get merged, lower it if one person splits.
@@ -67,11 +128,16 @@ struct Centroids(Vec<(i64, Vec<f32>)>);
 impl Centroids {
     fn load(c: &Connection) -> Result<Self, String> {
         let mut out: Vec<(i64, Vec<f32>)> = vec![];
-        let mut st = c.prepare("SELECT person_id, embedding FROM faces WHERE person_id IS NOT NULL ORDER BY person_id").map_err(es)?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, vector(&r.get::<_, Vec<u8>>(1)?)))).map_err(es)?;
+        let mut st = c
+            .prepare("SELECT person_id, embedding FROM faces WHERE model_id = ? AND person_id IS NOT NULL ORDER BY person_id")
+            .map_err(es)?;
+        let rows = st
+            .query_map([FREE_MODEL_ID], |r| Ok((r.get::<_, i64>(0)?, vector(&r.get::<_, Vec<u8>>(1)?))))
+            .map_err(es)?;
         for (p, e) in rows.flatten() {
             match out.last_mut() {
-                Some((id, sum)) if *id == p => sum.iter_mut().zip(&e).for_each(|(s, v)| *s += v),
+                Some((id, sum)) if *id == p && sum.len() == e.len() => sum.iter_mut().zip(&e).for_each(|(s, v)| *s += v),
+                Some((id, _)) if *id == p => {}
                 _ => out.push((p, e)),
             }
         }
@@ -82,13 +148,15 @@ impl Centroids {
     fn best(&self, e: &[f32]) -> Option<(i64, f32)> {
         self.0
             .iter()
+            .filter(|(_, sum)| sum.len() == e.len())
             .map(|(id, sum)| (*id, dot(sum, e) / dot(sum, sum).sqrt().max(1e-6)))
             .max_by(|a, b| a.1.total_cmp(&b.1))
     }
 
     fn add(&mut self, person: i64, e: &[f32]) {
         match self.0.iter_mut().find(|(id, _)| *id == person) {
-            Some((_, sum)) => sum.iter_mut().zip(e).for_each(|(s, v)| *s += v),
+            Some((_, sum)) if sum.len() == e.len() => sum.iter_mut().zip(e).for_each(|(s, v)| *s += v),
+            Some(_) => {}
             None => self.0.push((person, e.to_vec())),
         }
     }
@@ -102,10 +170,10 @@ pub fn scan(core: &Core, ids: Option<&[i64]>, job: &Job) -> Result<Value, String
         let mut st = c
             .prepare(
                 "SELECT id, path FROM photos WHERE master_id IS NULL AND deleted_at IS NULL AND path NOT LIKE 'immich://%' \
-                 AND id NOT IN (SELECT photo_id FROM face_scans) ORDER BY id",
+                 AND id NOT IN (SELECT photo_id FROM face_scans WHERE model_id = ?) ORDER BY id",
             )
             .map_err(es)?;
-        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(es)?;
+        let rows = st.query_map([FREE_MODEL_ID], |r| Ok((r.get(0)?, r.get(1)?))).map_err(es)?;
         rows.flatten().filter(|(id, _)| ids.is_none_or(|ids| ids.contains(id))).collect()
     };
     if todo.is_empty() {
@@ -142,7 +210,7 @@ pub fn scan(core: &Core, ids: Option<&[i64]>, job: &Job) -> Result<Value, String
             let person = match centroids.best(&e) {
                 Some((p, s)) if s >= MATCH => p,
                 _ => {
-                    tx.execute("INSERT INTO people DEFAULT VALUES", []).map_err(es)?;
+                    tx.execute("INSERT INTO people (model_id) VALUES (?)", [FREE_MODEL_ID]).map_err(es)?;
                     tx.last_insert_rowid()
                 }
             };
@@ -151,8 +219,8 @@ pub fn scan(core: &Core, ids: Option<&[i64]>, job: &Job) -> Result<Value, String
             let [x0, y0, x1, y1] = [f.bbox[0].max(0.0), f.bbox[1].max(0.0), f.bbox[2].min(w), f.bbox[3].min(h)];
             let [[lx, ly], [rx, ry], ..] = f.lm;
             tx.execute(
-                "INSERT INTO faces (photo_id, person_id, x, y, w, h, score, embedding, lx, ly, rx, ry) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![id, person, x0 / w, y0 / h, (x1 - x0) / w, (y1 - y0) / h, f.score, blob(&e), lx / w, ly / h, rx / w, ry / h],
+                "INSERT INTO faces (photo_id, person_id, x, y, w, h, score, embedding, lx, ly, rx, ry, model_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![id, person, x0 / w, y0 / h, (x1 - x0) / w, (y1 - y0) / h, f.score, blob(&e), lx / w, ly / h, rx / w, ry / h, FREE_MODEL_ID],
             )
             .map_err(es)?;
             let face_id = tx.last_insert_rowid();
@@ -166,7 +234,7 @@ pub fn scan(core: &Core, ids: Option<&[i64]>, job: &Job) -> Result<Value, String
                 let _ = catalog::write_jpeg(&crops.join(format!("{face_id}.jpg")), &crop);
             }
         }
-        tx.execute("INSERT OR REPLACE INTO face_scans (photo_id, faces) VALUES (?, ?)", params![id, faces.len() as i64]).map_err(es)?;
+        tx.execute("INSERT OR REPLACE INTO face_scans (photo_id, model_id, faces) VALUES (?, ?, ?)", params![id, FREE_MODEL_ID, faces.len() as i64]).map_err(es)?;
         tx.commit().map_err(es)?;
         drop(c);
         found += faces.len();
@@ -188,8 +256,8 @@ const EYES_IN_BOX: [[f32; 2]; 2] = [[0.30, 0.40], [0.73, 0.40]];
 
 /// The eyes (normalised to the upright photo) of every face found in `photo`.
 pub fn photo_eyes(c: &Connection, photo: i64) -> Vec<[[f32; 2]; 2]> {
-    let Ok(mut st) = c.prepare("SELECT x, y, w, h, lx, ly, rx, ry FROM faces WHERE photo_id = ?") else { return vec![] };
-    st.query_map([photo], |r| {
+    let Ok(mut st) = c.prepare("SELECT x, y, w, h, lx, ly, rx, ry FROM faces WHERE photo_id = ? AND model_id = ?") else { return vec![] };
+    st.query_map(params![photo, FREE_MODEL_ID], |r| {
         let b: [f32; 4] = [r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?];
         let lm: [Option<f32>; 4] = [r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?];
         Ok(match lm {
@@ -203,8 +271,8 @@ pub fn photo_eyes(c: &Connection, photo: i64) -> Vec<[[f32; 2]; 2]> {
 
 /// The face boxes (x, y, w, h, normalised to the upright photo) the face scan found in `photo`.
 pub fn photo_boxes(c: &Connection, photo: i64) -> Vec<[f32; 4]> {
-    let Ok(mut st) = c.prepare("SELECT x, y, w, h FROM faces WHERE photo_id = ?") else { return vec![] };
-    st.query_map([photo], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?])).map(|rows| rows.flatten().collect()).unwrap_or_default()
+    let Ok(mut st) = c.prepare("SELECT x, y, w, h FROM faces WHERE photo_id = ? AND model_id = ?") else { return vec![] };
+    st.query_map(params![photo, FREE_MODEL_ID], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?])).map(|rows| rows.flatten().collect()).unwrap_or_default()
 }
 
 /// 2DFAN4, loaded once (it is asked about every face of every photo culled).
@@ -264,7 +332,11 @@ pub fn after_import(core: &Arc<Core>, ids: &[i64]) {
 
 /// People with no faces left (after a merge, a move, or their photos were deleted) go.
 fn prune(c: &Connection) -> Result<(), String> {
-    c.execute("DELETE FROM people WHERE id NOT IN (SELECT person_id FROM faces WHERE person_id IS NOT NULL)", []).map_err(es)?;
+    c.execute(
+        "DELETE FROM people WHERE model_id = ? AND id NOT IN (SELECT person_id FROM faces WHERE model_id = ? AND person_id IS NOT NULL)",
+        params![FREE_MODEL_ID, FREE_MODEL_ID],
+    )
+    .map_err(es)?;
     Ok(())
 }
 
@@ -290,14 +362,17 @@ pub fn people(c: &Connection) -> Result<Vec<Person>, String> {
     let mut st = c
         .prepare(
             "SELECT p.id, p.name, p.hidden, COUNT(f.id), COUNT(DISTINCT f.photo_id), \
-             COALESCE((SELECT id FROM faces WHERE id = p.cover_face AND person_id = p.id), \
-                      (SELECT id FROM faces WHERE person_id = p.id ORDER BY score DESC LIMIT 1)) \
-             FROM people p JOIN faces f ON f.person_id = p.id JOIN photos ph ON ph.id = f.photo_id AND ph.deleted_at IS NULL \
+             COALESCE((SELECT id FROM faces WHERE id = p.cover_face AND person_id = p.id AND model_id = ?), \
+                      (SELECT id FROM faces WHERE person_id = p.id AND model_id = ? ORDER BY score DESC LIMIT 1)) \
+             FROM people p JOIN faces f ON f.person_id = p.id AND f.model_id = ? JOIN photos ph ON ph.id = f.photo_id AND ph.deleted_at IS NULL \
+             WHERE p.model_id = ? \
              GROUP BY p.id ORDER BY COUNT(DISTINCT f.photo_id) DESC, p.name, p.id",
         )
         .map_err(es)?;
     let rows = st
-        .query_map([], |r| Ok(Person { id: r.get(0)?, name: r.get(1)?, hidden: r.get(2)?, faces: r.get(3)?, photos: r.get(4)?, cover: r.get(5)? }))
+        .query_map(params![FREE_MODEL_ID, FREE_MODEL_ID, FREE_MODEL_ID, FREE_MODEL_ID], |r| {
+            Ok(Person { id: r.get(0)?, name: r.get(1)?, hidden: r.get(2)?, faces: r.get(3)?, photos: r.get(4)?, cover: r.get(5)? })
+        })
         .map_err(es)?;
     rows.collect::<Result<_, _>>().map_err(es)
 }
@@ -347,17 +422,20 @@ pub fn similar(c: &Connection, face: i64, limit: usize) -> Result<Vec<Face>, Str
     let (e, person): (Vec<u8>, Option<i64>) = c.query_row("SELECT embedding, person_id FROM faces WHERE id = ?", [face], |r| Ok((r.get(0)?, r.get(1)?))).map_err(es)?;
     let e = vector(&e);
     let mut st = c
-        .prepare(&format!("SELECT {FACE_COLS}, f.embedding FROM faces f JOIN photos ph ON ph.id = f.photo_id AND ph.deleted_at IS NULL WHERE f.id != ?"))
+        .prepare(&format!("SELECT {FACE_COLS}, f.embedding FROM faces f JOIN photos ph ON ph.id = f.photo_id AND ph.deleted_at IS NULL WHERE f.id != ? AND f.model_id = ?"))
         .map_err(es)?;
     let mut out: Vec<Face> = st
-        .query_map([face], |r| {
+        .query_map(params![face, FREE_MODEL_ID], |r| {
             let mut f = face_row(r)?;
-            f.similarity = Some(dot(&e, &vector(&r.get::<_, Vec<u8>>(10)?)));
+            let other = vector(&r.get::<_, Vec<u8>>(10)?);
+            if other.len() == e.len() {
+                f.similarity = Some(dot(&e, &other));
+            }
             Ok(f)
         })
         .map_err(es)?
         .flatten()
-        .filter(|f| f.similarity.unwrap_or(0.0) >= MATCH - 0.12 && (person.is_none() || f.person_id != person))
+        .filter(|f| f.similarity.is_some_and(|s| s >= MATCH - 0.12) && (person.is_none() || f.person_id != person))
         .collect();
     out.sort_by(|a, b| b.similarity.unwrap_or(0.0).total_cmp(&a.similarity.unwrap_or(0.0)));
     out.truncate(limit);
@@ -371,7 +449,7 @@ pub fn rename(c: &mut Connection, person: i64, name: &str) -> Result<i64, String
     let same: Option<i64> = if name.is_empty() {
         None
     } else {
-        c.query_row("SELECT id FROM people WHERE name = ? COLLATE NOCASE AND id != ? ORDER BY id LIMIT 1", params![name, person], |r| r.get(0)).optional().map_err(es)?
+        c.query_row("SELECT id FROM people WHERE model_id = ? AND name = ? COLLATE NOCASE AND id != ? ORDER BY id LIMIT 1", params![FREE_MODEL_ID, name, person], |r| r.get(0)).optional().map_err(es)?
     };
     match same {
         Some(into) => merge(c, &[into, person]),
@@ -416,7 +494,7 @@ pub fn move_faces(c: &mut Connection, faces: &[i64], person: Option<i64>) -> Res
     let person = match person {
         Some(p) => p,
         None => {
-            tx.execute("INSERT INTO people DEFAULT VALUES", []).map_err(es)?;
+            tx.execute("INSERT INTO people (model_id) VALUES (?)", [FREE_MODEL_ID]).map_err(es)?;
             tx.last_insert_rowid()
         }
     };
@@ -438,26 +516,40 @@ pub fn delete_faces(core: &Core, faces: &[i64]) -> Result<(), String> {
 pub fn delete_people(core: &Core, people: &[i64]) -> Result<(), String> {
     let ids: Vec<i64> = {
         let c = core.db();
-        let mut st = c.prepare(&format!("SELECT id FROM faces WHERE person_id IN ({})", list(people))).map_err(es)?;
-        st.query_map([], |r| r.get(0)).map_err(es)?.collect::<Result<_, _>>().map_err(es)?
+        let mut st = c.prepare(&format!("SELECT id FROM faces WHERE model_id = ? AND person_id IN ({})", list(people))).map_err(es)?;
+        st.query_map([FREE_MODEL_ID], |r| r.get(0)).map_err(es)?.collect::<Result<_, _>>().map_err(es)?
     };
     delete_faces(core, &ids)?;
-    core.db().execute(&format!("DELETE FROM people WHERE id IN ({})", list(people)), []).map_err(es)?;
+    core.db().execute(&format!("DELETE FROM people WHERE model_id = ? AND id IN ({})", list(people)), [FREE_MODEL_ID]).map_err(es)?;
     Ok(())
 }
 
-/// Forget every face and person, so the next scan starts over.
+/// Forget every face and person in the free index, so the next scan starts over without deleting Pro indexes.
 pub fn reset(core: &Core) -> Result<(), String> {
-    core.db().execute_batch("DELETE FROM faces; DELETE FROM people; DELETE FROM face_scans;").map_err(es)?;
-    let _ = fs::remove_dir_all(crops_dir(core));
+    let face_ids: Vec<i64> = {
+        let c = core.db();
+        let mut st = c.prepare("SELECT id FROM faces WHERE model_id = ?").map_err(es)?;
+        st.query_map([FREE_MODEL_ID], |r| r.get(0)).map_err(es)?.collect::<Result<_, _>>().map_err(es)?
+    };
+    {
+        let c = core.db();
+        c.execute("DELETE FROM faces WHERE model_id = ?", [FREE_MODEL_ID]).map_err(es)?;
+        c.execute("DELETE FROM people WHERE model_id = ?", [FREE_MODEL_ID]).map_err(es)?;
+        c.execute("DELETE FROM face_scans WHERE model_id = ?", [FREE_MODEL_ID]).map_err(es)?;
+    }
+    let dir = crops_dir(core);
+    for fid in face_ids {
+        let _ = fs::remove_file(dir.join(format!("{fid}.jpg")));
+    }
     Ok(())
 }
 
 pub fn stats(c: &Connection) -> Result<Value, String> {
     let one = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).map_err(es);
-    let pairs = |sql: &str| -> Result<Vec<(Value, i64)>, String> {
+    let one_m = |sql: &str| c.query_row(sql, [FREE_MODEL_ID], |r| r.get::<_, i64>(0)).map_err(es);
+    let pairs_m = |sql: &str| -> Result<Vec<(Value, i64)>, String> {
         let mut st = c.prepare(sql).map_err(es)?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, rusqlite::types::Value>(0)?, r.get(1)?))).map_err(es)?;
+        let rows = st.query_map([FREE_MODEL_ID], |r| Ok((r.get::<_, rusqlite::types::Value>(0)?, r.get(1)?))).map_err(es)?;
         Ok(rows
             .flatten()
             .map(|(k, n)| {
@@ -473,14 +565,14 @@ pub fn stats(c: &Connection) -> Result<Value, String> {
     let live = "JOIN photos ph ON ph.id = f.photo_id AND ph.deleted_at IS NULL";
     Ok(json!({
         "eligible": one("SELECT COUNT(*) FROM photos WHERE master_id IS NULL AND deleted_at IS NULL AND path NOT LIKE 'immich://%'")?,
-        "scanned": one("SELECT COUNT(*) FROM face_scans s JOIN photos ph ON ph.id = s.photo_id AND ph.deleted_at IS NULL")?,
-        "with_faces": one(&format!("SELECT COUNT(DISTINCT f.photo_id) FROM faces f {live}"))?,
-        "faces": one(&format!("SELECT COUNT(*) FROM faces f {live}"))?,
-        "people": one("SELECT COUNT(DISTINCT person_id) FROM faces WHERE person_id IS NOT NULL")?,
-        "named": one("SELECT COUNT(*) FROM people WHERE name != ''")?,
-        "hidden": one("SELECT COUNT(*) FROM people WHERE hidden")?,
-        "by_year": pairs(&format!("SELECT substr(ph.captured_at, 1, 4), COUNT(DISTINCT f.photo_id) FROM faces f {live} WHERE ph.captured_at IS NOT NULL GROUP BY 1 ORDER BY 1"))?,
-        "per_photo": pairs("SELECT MIN(faces, 6), COUNT(*) FROM face_scans s JOIN photos ph ON ph.id = s.photo_id AND ph.deleted_at IS NULL GROUP BY MIN(faces, 6) ORDER BY 1")?,
+        "scanned": one_m("SELECT COUNT(*) FROM face_scans s JOIN photos ph ON ph.id = s.photo_id AND ph.deleted_at IS NULL WHERE s.model_id = ?")?,
+        "with_faces": one_m(&format!("SELECT COUNT(DISTINCT f.photo_id) FROM faces f {live} WHERE f.model_id = ?"))?,
+        "faces": one_m(&format!("SELECT COUNT(*) FROM faces f {live} WHERE f.model_id = ?"))?,
+        "people": one_m("SELECT COUNT(DISTINCT person_id) FROM faces WHERE person_id IS NOT NULL AND model_id = ?")?,
+        "named": one_m("SELECT COUNT(*) FROM people WHERE name != '' AND model_id = ?")?,
+        "hidden": one_m("SELECT COUNT(*) FROM people WHERE hidden AND model_id = ?")?,
+        "by_year": pairs_m(&format!("SELECT substr(ph.captured_at, 1, 4), COUNT(DISTINCT f.photo_id) FROM faces f {live} WHERE ph.captured_at IS NOT NULL AND f.model_id = ? GROUP BY 1 ORDER BY 1"))?,
+        "per_photo": pairs_m("SELECT MIN(faces, 6), COUNT(*) FROM face_scans s JOIN photos ph ON ph.id = s.photo_id AND ph.deleted_at IS NULL WHERE s.model_id = ? GROUP BY MIN(faces, 6) ORDER BY 1")?,
     }))
 }
 
@@ -636,6 +728,44 @@ mod tests {
         assert!(st["faces"] == 3);
         // grouped by year, not by the faces' own `y` column
         assert_eq!(st["by_year"], json!([["2020", 1], ["2021", 2]]));
+    }
+
+    #[test]
+    fn free_people_and_stats_ignore_other_model_indexes() {
+        let dir = std::env::temp_dir().join(format!("ols-free-faces-isolation-{}", crate::new_token()));
+        let core = Core::open(dir.clone()).unwrap();
+        {
+            let c = core.db();
+            c.execute("INSERT INTO photos (id, path, folder, filename, captured_at) VALUES (1, '/p/a.jpg', '/p', 'a.jpg', '2025-01-01')", []).unwrap();
+            // Free index row (legacy-arcface)
+            c.execute("INSERT INTO people (id, name, model_id) VALUES (1, 'BK', ?)", [FREE_MODEL_ID]).unwrap();
+            c.execute("INSERT INTO faces (id, photo_id, person_id, x, y, w, h, score, embedding, model_id) VALUES (1, 1, 1, 0, 0, 0.1, 0.1, 0.9, ?, ?)", params![blob(&[1.0, 0.0]), FREE_MODEL_ID]).unwrap();
+            c.execute("INSERT INTO face_scans (photo_id, model_id, faces) VALUES (1, ?, 1)", [FREE_MODEL_ID]).unwrap();
+            // Pro index row (sface-faces) on the same catalog
+            c.execute("INSERT INTO people (id, name, model_id) VALUES (2, 'BK', 'sface-faces')", []).unwrap();
+            c.execute("INSERT INTO faces (id, photo_id, person_id, x, y, w, h, score, embedding, model_id) VALUES (2, 1, 2, 0, 0, 0.1, 0.1, 0.9, ?, 'sface-faces')", params![blob(&[0.0, 1.0])]).unwrap();
+            c.execute("INSERT INTO face_scans (photo_id, model_id, faces) VALUES (1, 'sface-faces', 1)", []).unwrap();
+
+            let list = people(&c).unwrap();
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].id, 1);
+
+            let st = stats(&c).unwrap();
+            assert_eq!(st["scanned"], 1);
+            assert_eq!(st["faces"], 1);
+            assert_eq!(st["people"], 1);
+            assert_eq!(st["named"], 1);
+        }
+
+        // Reset in free must only clear FREE_MODEL_ID and keep Pro's sface-faces rows intact
+        reset(&core).unwrap();
+        let c = core.db();
+        assert_eq!(people(&c).unwrap().len(), 0);
+        let pro_people: i64 = c.query_row("SELECT COUNT(*) FROM people WHERE model_id = 'sface-faces'", [], |r| r.get(0)).unwrap();
+        let pro_faces: i64 = c.query_row("SELECT COUNT(*) FROM faces WHERE model_id = 'sface-faces'", [], |r| r.get(0)).unwrap();
+        assert_eq!((pro_people, pro_faces), (1, 1));
+        drop(c);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Needs OPTIXEL_TEST_AI=1 and the face model (or face swap model) installed in the app's data folder:

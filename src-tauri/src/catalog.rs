@@ -77,6 +77,7 @@ pub fn open(path: &Path) -> Result<Connection, String> {
     let c = Connection::open(path).map_err(es)?;
     c.execute_batch(SCHEMA).map_err(es)?;
     c.execute_batch(crate::faces::SCHEMA).map_err(es)?;
+    crate::faces::migrate_schema(&c)?;
     // the eyes' landmarks (normalised), for blink detection; faces scanned before have none
     for col in ["lx", "ly", "rx", "ry"] {
         let _ = c.execute(&format!("ALTER TABLE faces ADD COLUMN {col} REAL"), []);
