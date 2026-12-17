@@ -325,7 +325,7 @@ fn call_tool(core: &Arc<Core>, name: &str, a: &Value) -> Value {
                         "rating": p.rating, "flag": catalog::flag_name(p.flag), "color_label": p.color_label,
                         "captured_at": p.captured_at, "camera": p.camera, "lens": p.lens, "iso": p.iso, "aperture": p.aperture,
                         "shutter": p.shutter, "focal_length": p.focal_length, "width": p.width, "height": p.height, "edited": p.edited,
-                        "subject_sharpness": sharp, "blink_detected": ana.as_ref().map(|m| m.blink_detected) }))
+                        "subject_sharpness": sharp, "blink_detected": ana.as_ref().and_then(|m| m.eye_openness.map(|_| m.blink_detected)) }))
                 })
                 .collect();
             Ok(vec![text(json!({ "count": photos.len(), "photos": photos, "notes": notes }))])

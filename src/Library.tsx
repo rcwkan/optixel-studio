@@ -1,7 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { message, open } from "@tauri-apps/plugin-dialog";
 import { ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
-import { api, AutoFunction, CloudAccount, CloudFolder, Culling, fileManagerName, Filter, flagName, FolderLoading, FolderProgress, ImmichAlbum, JobProgress, LABEL_COLORS, LABELS, NetworkDrive, Photo, Settings, SortBy, SortDir, Source, thumbUrl } from "./api";
+import { api, AutoFunction, CloudAccount, CloudFolder, Culling, fileManagerName, Filter, flagName, FolderLoading, FolderProgress, GoogleWebviewState, ImmichAlbum, JobProgress, LABEL_COLORS, LABELS, NetworkDrive, Photo, Settings, SortBy, SortDir, Source, thumbUrl } from "./api";
 import { AutoJobsStore, AutoView, FUNCS } from "./AutoView";
 import { Btn, HUE, Hue, Icon, Panel, Stars } from "./controls";
 import { FaceSearch } from "./People";
@@ -12,7 +12,7 @@ import { CameraView } from "./CameraView";
 import { CloudBrowser } from "./Storage";
 
 export type SelectMods = { shift: boolean; toggle: boolean };
-export type ViewMode = "grid" | "date" | "location" | "camera" | "viewer";
+export type ViewMode = "grid" | "date" | "location" | "camera" | "viewer" | "google-webview";
 
 type Props = {
   photos: Photo[];
@@ -39,6 +39,13 @@ type Props = {
   nextPage: number | null;
   onLoadMore: () => void;
   onPickGoogle: () => void;
+  onOpenGoogleWebview?: () => void;
+  googleWebview?: GoogleWebviewState;
+  dockGoogleRev?: number;
+  overlayBlocked?: boolean;
+  lastGoogleImportedIds?: number[];
+  onDevelopGoogleIds?: (ids: number[]) => void;
+  onStatus?: (msg: string) => void;
   onSyncApple?: () => void;
   onSyncAmazon?: () => void;
   onSyncAdobe?: () => void;
@@ -105,6 +112,24 @@ export function Library(p: Props) {
   const [cloudDirs, setCloudDirs] = useState<CloudFolder[]>([]);
   const [browse, setBrowse] = useState<CloudAccount | null>(null);
   const [showAdvFilter, setShowAdvFilter] = useState(false);
+  const [gpSearch, setGpSearch] = useState("");
+  const [gpBusy, setGpBusy] = useState(false);
+  const [popoverOpen, setPopoverOpen] = useState(false);
+  const gpHostRef = useRef<HTMLDivElement>(null);
+  const mainToolbarRef = useRef<HTMLDivElement>(null);
+  const gpBarRef = useRef<HTMLDivElement>(null);
+  const pendingGpNav = useRef<{ target: "photos" | "favorites" | "albums" | "recent" | "search"; query?: string } | null>(null);
+  const runGoogleWebview = async (job: () => Promise<unknown>, okMsg?: string) => {
+    setGpBusy(true);
+    try {
+      await job();
+      if (okMsg) p.onStatus?.(okMsg);
+    } catch (e) {
+      p.onStatus?.(`Google Photos: ${e}`);
+    } finally {
+      setGpBusy(false);
+    }
+  };
   const hasAdvFilters = Boolean(f.copy_type || f.aspect || f.edited != null);
   const advFilterCount = [f.copy_type, f.aspect, f.edited != null ? f.edited : null].filter(Boolean).length;
   const immichUrl = p.settings?.immich_url;
@@ -190,11 +215,174 @@ export function Library(p: Props) {
       ⋯
     </button>
   );
+  const googleHasApi = Boolean(p.settings?.google_client_id);
+  const googleHasWebview = Boolean(p.settings?.google_webview_enabled);
+  const googleAlbumFolders = p.folders.filter(([folder]) => folder.startsWith(googleDir + sep));
+  const googleTotalCount = count(googleDir);
+  const googleDirectCount = p.folders.find(([d]) => d === googleDir)?.[1] ?? (googleAlbumFolders.length === 0 ? googleTotalCount : 0);
+
+  const localOverlayOpen = Boolean(browse);
+  useEffect(() => {
+    const syncPopovers = () => {
+      try {
+        setPopoverOpen(Boolean(document.querySelector(":popover-open")));
+      } catch {
+        setPopoverOpen(false);
+      }
+    };
+    document.addEventListener("toggle", syncPopovers, true);
+    return () => document.removeEventListener("toggle", syncPopovers, true);
+  }, []);
+
+  useEffect(() => {
+    if (p.dockGoogleRev && p.dockGoogleRev > 0) {
+      setViewMode("google-webview");
+    }
+  }, [p.dockGoogleRev]);
+
+  const filterViewKey = `${f.view ?? ""}|${f.folder ?? ""}|${f.immich_album ?? ""}|${f.in_bin ?? ""}`;
+  const prevFilterViewKey = useRef(filterViewKey);
+  useEffect(() => {
+    if (prevFilterViewKey.current !== filterViewKey) {
+      prevFilterViewKey.current = filterViewKey;
+      if (viewMode === "google-webview") {
+        setViewMode("grid");
+      }
+    }
+  }, [filterViewKey, viewMode]);
+
+  const measureGpBounds = () => {
+    const el = gpHostRef.current;
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    const minTop = Math.max(
+      r.top,
+      mainToolbarRef.current?.getBoundingClientRect().bottom ?? 0,
+      gpBarRef.current?.getBoundingClientRect().bottom ?? 0,
+    );
+    const height = Math.max(0, r.bottom - minTop);
+    if (r.width < 40 || height < 40) return null;
+    return { x: r.left, y: minTop, width: r.width, height };
+  };
+
+  const openGoogleInLibrary = (target?: "photos" | "favorites" | "albums" | "recent" | "search", query?: string) => {
+    if (p.googleWebview?.open && p.googleWebview.mode === "window" && target) {
+      void runGoogleWebview(() => api.googleWebviewNavigate(target, query));
+      return;
+    }
+    if (target) {
+      pendingGpNav.current = { target, query };
+    }
+    if (viewMode === "google-webview" && target && !p.overlayBlocked && !localOverlayOpen && !popoverOpen) {
+      const b = measureGpBounds();
+      pendingGpNav.current = null;
+      if (b) {
+        void runGoogleWebview(() => api.googleWebviewDock(b, target, query));
+        return;
+      }
+    }
+    setViewMode("google-webview");
+  };
+
+  useEffect(() => {
+    const shouldShow = googleHasWebview && viewMode === "google-webview" && !p.overlayBlocked && !localOverlayOpen && !popoverOpen;
+    if (!shouldShow) {
+      if (p.googleWebview?.open && p.googleWebview.mode === "docked") {
+        void api.googleWebviewSetVisible(false);
+      }
+      return;
+    }
+    const el = gpHostRef.current;
+    if (!el) return;
+
+    let cancelled = false;
+    let raf = 0;
+    let raf2 = 0;
+    let settleTimer = 0;
+
+    const syncBounds = () => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => {
+        if (cancelled) return;
+        const b = measureGpBounds();
+        if (b) {
+          void api.googleWebviewSetBounds(b);
+        }
+      });
+    };
+
+    const b0 = measureGpBounds();
+    const pending = pendingGpNav.current;
+    pendingGpNav.current = null;
+    if (b0) {
+      void api
+        .googleWebviewDock(b0, pending?.target, pending?.query)
+        .then(() => {
+          if (cancelled) return;
+          syncBounds();
+          raf2 = requestAnimationFrame(() => {
+            if (!cancelled) syncBounds();
+          });
+          settleTimer = window.setTimeout(() => {
+            if (!cancelled) syncBounds();
+          }, 150);
+        })
+        .catch((e) => p.onStatus?.(`Google Photos: ${e}`));
+    }
+
+    const ro = new ResizeObserver(syncBounds);
+    ro.observe(el);
+    if (gpBarRef.current) ro.observe(gpBarRef.current);
+    if (mainToolbarRef.current) ro.observe(mainToolbarRef.current);
+    window.addEventListener("resize", syncBounds);
+    window.visualViewport?.addEventListener("resize", syncBounds);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+      cancelAnimationFrame(raf2);
+      clearTimeout(settleTimer);
+      ro.disconnect();
+      window.removeEventListener("resize", syncBounds);
+      window.visualViewport?.removeEventListener("resize", syncBounds);
+    };
+  }, [googleHasWebview, viewMode, p.overlayBlocked, localOverlayOpen, popoverOpen, p.googleWebview?.mode, p.googleWebview?.album]);
+
+  useEffect(() => {
+    const shouldShow = googleHasWebview && viewMode === "google-webview" && !p.overlayBlocked && !localOverlayOpen && !popoverOpen;
+    if (!shouldShow) return;
+    const raf = requestAnimationFrame(() => {
+      const b = measureGpBounds();
+      if (b) void api.googleWebviewSetBounds(b);
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [
+    googleHasWebview,
+    viewMode,
+    p.overlayBlocked,
+    localOverlayOpen,
+    popoverOpen,
+    p.googleWebview?.open,
+    p.googleWebview?.mode,
+    p.googleWebview?.album,
+    p.lastGoogleImportedIds?.length,
+    showAdvFilter,
+    panel,
+    f.view,
+  ]);
   // Photo services: the connected ones show under Cloud & services, the others are offered by its ＋.
   // All but Immich are synced into a folder of the catalog: one row each, with its pick or sync.
   const services: { source: Source; label: string; hint: string; on: boolean; dir?: string; sync?: [string, string, (() => void) | undefined] }[] = [
     { source: "immich", label: "Immich", hint: "Browse photos and albums on your Immich server", on: !!immichUrl },
-    { source: "google", label: "Google Photos", hint: "Pick photos to download and edit", on: !!p.settings?.google_client_id, dir: googleDir, sync: ["＋", "Pick photos…", p.onPickGoogle] },
+    {
+      source: "google",
+      label: "Google Photos",
+      hint: "Embedded WebView (Experimental, no API key) or Google Cloud API",
+      on: googleHasApi || googleHasWebview,
+      dir: googleDir,
+      sync: googleHasApi
+        ? ["＋", "Pick photos…", p.onPickGoogle]
+        : ["↗", "Open Google Photos WebView", p.onOpenGoogleWebview],
+    },
     { source: "apple", label: "Apple iCloud Photos", hint: "Your Photos library or iCloud folder", on: !!p.settings?.apple_photos_path, dir: appleDir, sync: ["↻", "Sync iCloud Photos", p.onSyncApple] },
     { source: "amazon", label: "Amazon Photos", hint: "Your Amazon Photos sync folder", on: !!p.settings?.amazon_photos_path, dir: amazonDir, sync: ["↻", "Sync Amazon Photos", p.onSyncAmazon] },
     { source: "adobe", label: "Adobe Cloud Photos", hint: "Creative Cloud Files or Lightroom", on: !!p.settings?.adobe_cloud_path, dir: adobeDir, sync: ["↻", "Sync Adobe Cloud", p.onSyncAdobe] },
@@ -370,7 +558,7 @@ export function Library(p: Props) {
         >
           {!clouds.length && !services.some((s) => s.on) && <p className="text-[11px] text-neutral-500">Use ＋ to connect Immich, Google Photos, iCloud, Dropbox and more.</p>}
           {services
-            .filter((s) => s.on && s.dir)
+            .filter((s) => s.on && s.dir && !(s.source === "google" && googleHasWebview))
             .map((s) => {
               const dir = s.dir!;
               const [glyph, what, sync] = s.sync!;
@@ -381,7 +569,7 @@ export function Library(p: Props) {
                   label={s.label}
                   hue="violet"
                   icon={<Icon d={ICONS.cloud} />}
-                  count={p.folders.find(([d]) => d === dir)?.[1] ?? 0}
+                  count={count(dir)}
                   active={f.folder === dir}
                   loading={isCurLoading}
                   progress={isCurLoading ? p.loadingFolder?.progress : undefined}
@@ -397,6 +585,117 @@ export function Library(p: Props) {
                 />
               );
             })}
+          {googleHasWebview && (
+            <>
+              <SubHead
+                label={
+                  <>
+                    <span>Google Photos</span>
+                    <span
+                      className="rounded border border-[var(--tint-amber-border)] bg-[var(--tint-amber-bg)] px-1 py-px text-[8px] font-semibold uppercase tracking-wide text-[var(--tint-amber-text)]"
+                      title="Google Photos Embedded WebView is an experimental feature"
+                    >
+                      Exp
+                    </span>
+                  </>
+                }
+              >
+                <div className="flex items-center">
+                  <button
+                    type="button"
+                    title={
+                      p.googleWebview?.open && p.googleWebview.mode === "window"
+                        ? "Focus Google Photos window"
+                        : "Open Google Photos in Library"
+                    }
+                    className={side}
+                    onClick={() =>
+                      p.googleWebview?.open && p.googleWebview.mode === "window"
+                        ? p.onOpenGoogleWebview?.()
+                        : openGoogleInLibrary()
+                    }
+                  >
+                    ↗
+                  </button>
+                  <button
+                    type="button"
+                    title="Tile Optixel Studio and Google Photos side-by-side"
+                    className={side}
+                    onClick={() => void runGoogleWebview(() => api.googleWebviewTile())}
+                  >
+                    ◫
+                  </button>
+                  {googleHasApi && (
+                    <button
+                      type="button"
+                      title="Pick photos via Google Cloud API…"
+                      className={side}
+                      onClick={p.onPickGoogle}
+                    >
+                      ＋
+                    </button>
+                  )}
+                  {manage("google")}
+                </div>
+              </SubHead>
+              <FolderRow
+                indent
+                label="Imported Photos"
+                hue="violet"
+                icon={<Icon d={ICONS.cloud} />}
+                count={googleDirectCount}
+                active={f.folder === googleDir}
+                loading={p.loadingFolder?.viewId === "google" || p.loadingFolder?.viewId === `folder:${googleDir}`}
+                progress={p.loadingFolder?.viewId === "google" || p.loadingFolder?.viewId === `folder:${googleDir}` ? p.loadingFolder?.progress : undefined}
+                onClick={() => p.onOpenFolder(googleDir)}
+              />
+              {googleAlbumFolders.map(([folder, n]) => (
+                <FolderRow
+                  indent
+                  key={folder}
+                  label={folder.slice((googleDir + sep).length)}
+                  title={folder}
+                  hue="violet"
+                  icon={<Icon d={ICONS.album} />}
+                  count={n}
+                  active={f.folder === folder}
+                  loading={p.loadingFolder?.viewId === `folder:${folder}`}
+                  progress={p.loadingFolder?.viewId === `folder:${folder}` ? p.loadingFolder?.progress : undefined}
+                  onClick={() => p.onOpenFolder(folder)}
+                />
+              ))}
+              {(
+                [
+                  ["photos", "WebView: All Photos", ICONS.photos],
+                  ["favorites", "WebView: Favorites", ICONS.star],
+                  ["albums", "WebView: Albums", ICONS.album],
+                  ["recent", "WebView: Recently Added", ICONS.calendar],
+                ] as const
+              ).map(([target, label, iconPath]) => {
+                const isHere =
+                  Boolean(p.googleWebview?.open) &&
+                  (p.googleWebview?.section === target || (target === "albums" && p.googleWebview?.section === "album"));
+                return (
+                  <FolderRow
+                    indent
+                    key={target}
+                    label={label}
+                    title={`Open ${label.replace("WebView: ", "")} in Google Photos WebView`}
+                    hue="violet"
+                    icon={
+                      <span className="relative flex">
+                        <Icon d={iconPath} />
+                        {isHere && <span className="absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full bg-emerald-500 ring-1 ring-neutral-900" />}
+                      </span>
+                    }
+                    active={isHere}
+                    onClick={() => openGoogleInLibrary(target)}
+                    actions={<span className="px-1 text-[10px] text-neutral-500">↗</span>}
+                  />
+                );
+              })}
+            </>
+          )}
           {immichUrl && (
             <>
               <SubHead label="Immich">
@@ -568,8 +867,8 @@ export function Library(p: Props) {
         </Panel>
       </aside>
 
-      <main className="flex min-w-0 flex-1 flex-col">
-          <div className="flex flex-wrap items-center gap-2 border-b border-neutral-800 bg-neutral-900 px-3 py-2 text-[11px]">
+      <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          <div ref={mainToolbarRef} className="flex shrink-0 flex-wrap items-center gap-2 border-b border-neutral-800 bg-neutral-900 px-3 py-2 text-[11px]">
           <input
             className="w-56 rounded bg-neutral-800 px-2 py-1 outline-none placeholder:text-neutral-500 focus:ring-1 focus:ring-sky-600"
             placeholder="Search filename, camera, lens, keywords, people"
@@ -889,7 +1188,42 @@ export function Library(p: Props) {
               </svg>
               <span>Viewer</span>
             </button>
+            {googleHasWebview && (
+              <button
+                type="button"
+                onClick={() => openGoogleInLibrary()}
+                className={`flex items-center gap-1.5 rounded px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                  viewMode === "google-webview"
+                    ? "bg-[var(--theme-accent,#0ea5e9)] text-[var(--theme-accent-contrast,#ffffff)] font-semibold shadow-xs"
+                    : "text-neutral-400 hover:text-neutral-200"
+                }`}
+                title="Browse Google Photos embedded directly in the Library area (Experimental)"
+              >
+                <Icon d={ICONS.cloud} className="h-3.5 w-3.5" />
+                <span>Google Photos</span>
+                <span className="rounded border border-[var(--tint-amber-border)] bg-[var(--tint-amber-bg)] px-1 py-px text-[8px] font-semibold uppercase leading-none text-[var(--tint-amber-text)]">
+                  Exp
+                </span>
+              </button>
+            )}
           </div>
+
+          {googleHasWebview && viewMode === "google-webview" && (
+            <button
+              type="button"
+              disabled={gpBusy}
+              onClick={() =>
+                void runGoogleWebview(
+                  () => api.googleWebviewTriggerDownload(true),
+                  "Downloading photo(s) from Google Photos to open in Develop…",
+                )
+              }
+              title="Download the open or selected Google Photo(s) and open directly in Optixel Develop"
+              className="flex items-center gap-1.5 rounded-md bg-[var(--theme-accent,#0ea5e9)] px-3 py-1 text-[11px] font-semibold text-[var(--theme-accent-contrast,#ffffff)] shadow-xs transition-colors hover:bg-[var(--theme-accent-hover)] cursor-pointer disabled:opacity-50"
+            >
+              <span>✎ Open in Develop</span>
+            </button>
+          )}
 
           {f.ids ? (
             <span className={`ml-auto flex items-center gap-1.5 rounded px-2 py-0.5 text-neutral-100 ${HUE[resultFn.hue].soft}`} title="Photos chosen by an auto function">
@@ -917,6 +1251,189 @@ export function Library(p: Props) {
           )}
           <input type="range" className="ol-range w-24" min={110} max={320} value={size} onChange={(e) => setSize(+e.target.value)} title="Thumbnail size" />
         </div>
+
+        {googleHasWebview && (viewMode === "google-webview" || p.googleWebview?.open || (f.folder != null && under(f.folder, googleDir))) && (
+          <div ref={gpBarRef} className="flex shrink-0 flex-wrap items-center gap-2 border-b border-neutral-800 bg-neutral-900/95 px-3 py-1.5 text-[11px]">
+            <div className="flex items-center gap-1.5">
+              <span
+                className={`h-2 w-2 shrink-0 rounded-full ${p.googleWebview?.open ? "bg-emerald-500" : "bg-neutral-500"}`}
+                title={p.googleWebview?.open ? "Google Photos WebView is open" : "Google Photos WebView is closed"}
+              />
+              <span className="font-medium text-neutral-200">Google Photos WebView</span>
+              <span
+                className="rounded border border-[var(--tint-amber-border)] bg-[var(--tint-amber-bg)] px-1.5 py-px text-[9px] font-semibold uppercase tracking-wide text-[var(--tint-amber-text)]"
+                title="Google Photos Embedded WebView is an experimental feature"
+              >
+                Experimental
+              </span>
+              {p.googleWebview?.open && p.googleWebview.album && (
+                <span
+                  className="rounded border border-violet-500/35 bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-medium text-violet-300"
+                  title={`Downloads from this album will auto-import into Google Photos/${p.googleWebview.album}`}
+                >
+                  Album: {p.googleWebview.album} → subfolder
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1 rounded bg-neutral-800/80 p-0.5 border border-neutral-700/60">
+              {(
+                [
+                  ["photos", "Photos"],
+                  ["favorites", "Favorites"],
+                  ["albums", "Albums"],
+                  ["recent", "Recent"],
+                ] as const
+              ).map(([target, label]) => {
+                const active =
+                  Boolean(p.googleWebview?.open) &&
+                  (p.googleWebview?.section === target || (target === "albums" && p.googleWebview?.section === "album"));
+                return (
+                  <button
+                    key={target}
+                    type="button"
+                    disabled={gpBusy}
+                    onClick={() => openGoogleInLibrary(target)}
+                    className={`rounded px-2 py-0.5 text-[11px] transition-colors cursor-pointer disabled:opacity-50 ${
+                      active
+                        ? "bg-[var(--theme-accent,#0ea5e9)] text-[var(--theme-accent-contrast,#ffffff)] font-medium"
+                        : "text-neutral-400 hover:bg-neutral-700/60 hover:text-neutral-100"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <form
+              className="flex items-center gap-1"
+              onSubmit={(e) => {
+                e.preventDefault();
+                openGoogleInLibrary("search", gpSearch);
+              }}
+            >
+              <input
+                type="search"
+                value={gpSearch}
+                onChange={(e) => setGpSearch(e.target.value)}
+                placeholder="Search Google Photos…"
+                className="w-40 rounded border border-neutral-700/70 bg-neutral-800 px-2 py-0.5 text-[11px] text-neutral-100 placeholder:text-neutral-500 outline-none focus:border-[var(--theme-accent,#0ea5e9)]"
+              />
+              <button
+                type="submit"
+                disabled={gpBusy}
+                className="rounded border border-neutral-700/70 bg-neutral-800 px-2 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-700 hover:text-white cursor-pointer disabled:opacity-50"
+              >
+                Go
+              </button>
+            </form>
+
+            <div className="ml-auto flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={gpBusy}
+                onClick={() =>
+                  void runGoogleWebview(
+                    () => api.googleWebviewTriggerDownload(true),
+                    "Downloading selected photo(s) to open in Develop…",
+                  )
+                }
+                title="Download the open or selected photo(s) from Google Photos WebView and open directly in Develop (Shift+D)"
+                className="rounded bg-[var(--theme-accent,#0ea5e9)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--theme-accent-contrast,#ffffff)] hover:bg-[var(--theme-accent-hover)] cursor-pointer disabled:opacity-50"
+              >
+                ✎ Open in Develop
+              </button>
+              <button
+                type="button"
+                disabled={gpBusy}
+                onClick={() =>
+                  void runGoogleWebview(
+                    () => api.googleWebviewTriggerDownload(false),
+                    "Triggered Google Photos download (Shift+D)…",
+                  )
+                }
+                title="Open a photo or select photos/album in Google Photos, then click to download & auto-import (Shift+D)"
+                className="rounded border border-neutral-700/70 bg-neutral-800 px-2.5 py-0.5 text-[11px] font-medium text-neutral-200 hover:bg-neutral-700 hover:text-white cursor-pointer disabled:opacity-50"
+              >
+                ↓ Import
+              </button>
+              {p.lastGoogleImportedIds && p.lastGoogleImportedIds.length > 0 && (
+                <button
+                  type="button"
+                  disabled={gpBusy}
+                  onClick={() => p.onDevelopGoogleIds?.(p.lastGoogleImportedIds!)}
+                  title="Open the most recently downloaded Google Photos item(s) in Develop"
+                  className="rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/25 cursor-pointer disabled:opacity-50"
+                >
+                  ✎ Open Last ({p.lastGoogleImportedIds.length})
+                </button>
+              )}
+              {viewMode === "google-webview" && p.googleWebview?.mode === "docked" ? (
+                <button
+                  type="button"
+                  disabled={gpBusy}
+                  onClick={() => {
+                    void runGoogleWebview(() => api.googleWebviewUndock());
+                    setViewMode("grid");
+                  }}
+                  title="Pop Google Photos out into a floating window"
+                  className="rounded border border-neutral-700/70 bg-neutral-800 px-2 py-0.5 text-[11px] text-neutral-200 hover:bg-neutral-700 hover:text-white cursor-pointer disabled:opacity-50"
+                >
+                  ↗ Pop out
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={gpBusy}
+                  onClick={() => setViewMode("google-webview")}
+                  title="Embed Google Photos inside the Library area"
+                  className="rounded border border-neutral-700/70 bg-neutral-800 px-2 py-0.5 text-[11px] text-neutral-200 hover:bg-neutral-700 hover:text-white cursor-pointer disabled:opacity-50"
+                >
+                  ▣ Dock in Library
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={gpBusy}
+                onClick={() => {
+                  void runGoogleWebview(() => api.googleWebviewTile());
+                  if (viewMode === "google-webview") setViewMode("grid");
+                }}
+                title="Arrange Optixel Studio and Google Photos side-by-side"
+                className="rounded border border-neutral-700/70 bg-neutral-800 px-2 py-0.5 text-[11px] text-neutral-200 hover:bg-neutral-700 hover:text-white cursor-pointer disabled:opacity-50"
+              >
+                ◫ Tile
+              </button>
+              {p.googleWebview?.open && (
+                <button
+                  type="button"
+                  disabled={gpBusy}
+                  onClick={() => void runGoogleWebview(() => api.googleWebviewReload())}
+                  title="Reload Google Photos WebView"
+                  className="rounded border border-neutral-700/70 bg-neutral-800 px-2 py-0.5 text-[11px] text-neutral-200 hover:bg-neutral-700 hover:text-white cursor-pointer disabled:opacity-50"
+                >
+                  ↻
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={gpBusy}
+                onClick={() => {
+                  if (p.googleWebview?.open) {
+                    void runGoogleWebview(() => api.googleWebviewClose());
+                    if (viewMode === "google-webview") setViewMode("grid");
+                  } else {
+                    openGoogleInLibrary();
+                  }
+                }}
+                className="rounded border border-neutral-700/70 bg-neutral-800 px-2 py-0.5 text-[11px] text-neutral-200 hover:bg-neutral-700 hover:text-white cursor-pointer disabled:opacity-50"
+              >
+                {p.googleWebview?.open ? "Close" : "Open"}
+              </button>
+            </div>
+          </div>
+        )}
 
         {showAdvFilter && (
           <div className="flex flex-col gap-2 border-b border-neutral-800 bg-neutral-900/95 px-3 py-2 text-[11px]">
@@ -1087,7 +1604,18 @@ export function Library(p: Props) {
           </div>
         )}
 
-        {viewMode === "viewer" ? (
+        {viewMode === "google-webview" ? (
+          <div
+            ref={gpHostRef}
+            className="relative flex flex-1 min-h-0 items-center justify-center bg-neutral-950/30 text-xs text-neutral-500"
+          >
+            {p.overlayBlocked || localOverlayOpen || popoverOpen ? (
+              <span>Google Photos WebView paused while dialog or menu is open</span>
+            ) : (
+              <span>Loading Google Photos…</span>
+            )}
+          </div>
+        ) : viewMode === "viewer" ? (
           <PhotoViewer
             photos={p.photos}
             active={p.active}
@@ -1605,10 +2133,10 @@ function Heading({ label, hue, d }: { label: string; hue: Hue; d?: string }) {
 }
 
 /** An account or service inside a sidebar group, with its own small buttons. */
-function SubHead({ label, children }: { label: string; children?: ReactNode }) {
+function SubHead({ label, children }: { label: ReactNode; children?: ReactNode }) {
   return (
     <div className="mt-2 flex items-center justify-between pl-2 text-[10px] uppercase tracking-wider text-neutral-500">
-      <span className="truncate">{label}</span>
+      <span className="flex items-center gap-1.5 truncate">{label}</span>
       {children}
     </div>
   );
@@ -2063,7 +2591,12 @@ export function ExportDialog({ ids, settings, dest: initialDest = "", onClose }:
               Upload to Immich{settings?.immich_url ? "" : " — connect it in Library first"}
             </option>
             <option value="google" disabled={!settings?.google_client_id}>
-              Upload to Google Photos{settings?.google_client_id ? "" : " — connect it in Library first"}
+              Upload to Google Photos
+              {settings?.google_client_id
+                ? ""
+                : settings?.google_webview_enabled
+                  ? " — requires Google Cloud API (or drag exports into WebView)"
+                  : " — connect it in Library first"}
             </option>
             <option value="apple" disabled={!settings?.apple_photos_path}>
               Save to Apple Photos / iCloud{settings?.apple_photos_path ? "" : " — connect it in Library first"}
@@ -2118,7 +2651,19 @@ export function ExportDialog({ ids, settings, dest: initialDest = "", onClose }:
 }
 
 /** Connect or disconnect Immich / Google Photos / Apple iCloud / Amazon Photos / Adobe Cloud Photos. */
-export function RemoteDialog({ source, settings, setSettings, onClose }: { source: Source; settings: Settings; setSettings: (s: Settings) => void; onClose: () => void }) {
+export function RemoteDialog({
+  source,
+  settings,
+  setSettings,
+  onClose,
+  onGoogleWebviewConnected,
+}: {
+  source: Source;
+  settings: Settings;
+  setSettings: (s: Settings) => void;
+  onClose: () => void;
+  onGoogleWebviewConnected?: () => void;
+}) {
   const titles: Record<Source, string> = {
     immich: "Immich",
     google: "Google Photos",
@@ -2131,7 +2676,7 @@ export function RemoteDialog({ source, settings, setSettings, onClose }: { sourc
       case "immich":
         return !!settings.immich_url;
       case "google":
-        return !!settings.google_client_id;
+        return Boolean(settings.google_client_id || settings.google_webview_enabled);
       case "apple":
         return !!settings.apple_photos_path;
       case "amazon":
@@ -2143,6 +2688,8 @@ export function RemoteDialog({ source, settings, setSettings, onClose }: { sourc
   const connected = isConnected();
   const [url, setUrl] = useState(settings.immich_url);
   const [clientId, setClientId] = useState(settings.google_client_id);
+  const [googleMode, setGoogleMode] = useState<"webview" | "oauth">("webview");
+  const [infoMsg, setInfoMsg] = useState("");
   const [path, setPath] = useState(
     source === "apple"
       ? settings.apple_photos_path || ""
@@ -2239,7 +2786,13 @@ export function RemoteDialog({ source, settings, setSettings, onClose }: { sourc
       case "immich":
         return run("Connecting…", () => api.immichConnect(url, secret));
       case "google":
-        return run("Finish signing in to Google in your browser…", () => api.googleConnect(clientId, secret));
+        return googleMode === "webview"
+          ? run("Opening Google Photos in Library…", async () => {
+              const s = await api.googleWebviewConnect();
+              onGoogleWebviewConnected?.();
+              return s;
+            })
+          : run("Finish signing in to Google in your browser…", () => api.googleConnect(clientId, secret));
       case "apple":
         return run("Connecting Apple iCloud Photos…", () => api.appleConnect(path));
       case "amazon":
@@ -2255,7 +2808,7 @@ export function RemoteDialog({ source, settings, setSettings, onClose }: { sourc
       case "immich":
         return !!url.trim() && !!secret.trim();
       case "google":
-        return !!clientId.trim() && !!secret.trim();
+        return googleMode === "webview" ? true : !!clientId.trim() && !!secret.trim();
       case "apple":
       case "amazon":
       case "adobe":
@@ -2286,11 +2839,69 @@ export function RemoteDialog({ source, settings, setSettings, onClose }: { sourc
               </div>
             )}
             {source === "google" && (
-              <div className="grid grid-cols-[110px_1fr] items-center gap-2">
-                <span className="text-neutral-400">Client ID</span>
-                <input className={field} value={clientId} onChange={(e) => setClientId(e.target.value)} placeholder="….apps.googleusercontent.com" />
-                <span className="text-neutral-400">Client secret</span>
-                <input className={field} type="password" value={secret} onChange={(e) => setSecret(e.target.value)} />
+              <div className="space-y-3">
+                <div className="grid grid-cols-2 gap-1 rounded-md border border-neutral-800 bg-neutral-950/70 p-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setGoogleMode("webview");
+                      setError("");
+                    }}
+                    className={`flex items-center justify-center gap-1.5 rounded px-2.5 py-1.5 text-[11px] font-medium transition-colors ${
+                      googleMode === "webview"
+                        ? "bg-neutral-800 text-neutral-100 shadow-sm"
+                        : "text-neutral-400 hover:text-neutral-200"
+                    }`}
+                  >
+                    <span>Embedded WebView</span>
+                    <span className="rounded border border-[var(--tint-amber-border)] bg-[var(--tint-amber-bg)] px-1 py-px text-[9px] font-semibold uppercase tracking-wide text-[var(--tint-amber-text)]">
+                      Experimental
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setGoogleMode("oauth");
+                      setError("");
+                    }}
+                    className={`rounded px-2.5 py-1.5 text-[11px] font-medium transition-colors ${
+                      googleMode === "oauth"
+                        ? "bg-neutral-800 text-neutral-100 shadow-sm"
+                        : "text-neutral-400 hover:text-neutral-200"
+                    }`}
+                  >
+                    Google Cloud API
+                  </button>
+                </div>
+                {googleMode === "webview" ? (
+                  <div className="space-y-2.5">
+                    <div className="space-y-1.5 rounded-md border border-neutral-800 bg-neutral-800/40 p-3 text-[11px] leading-relaxed text-neutral-300">
+                      <div className="font-medium text-neutral-100">No Google Cloud project or API key required</div>
+                      <p className="text-neutral-400">
+                        Opens <span className="font-mono text-neutral-200">photos.google.com</span> in an isolated in-app browser window. Sign in once with your Google account, then download individual photos or multi-photo ZIPs (<span className="font-mono text-neutral-200">Shift+D</span>) to auto-import them into your catalog.
+                      </p>
+                      <p className="text-neutral-500">
+                        Tip: Drag exported files directly onto the Google Photos window to upload them back.
+                      </p>
+                    </div>
+                    <div className="space-y-1 rounded-md border border-[var(--tint-amber-border)] bg-[var(--tint-amber-bg)] p-2.5 text-[11px] leading-relaxed text-[var(--tint-amber-text)]">
+                      <div className="font-semibold">Experimental Feature Disclaimer</div>
+                      <p>
+                        Embedded WebView provides unofficial access to <span className="font-mono">photos.google.com</span>. Optixel Studio is not affiliated with or endorsed by Google LLC, and your use remains subject to Google&apos;s Terms of Service and Privacy Policy.
+                      </p>
+                      <p>
+                        Google may restrict sign-in inside embedded WebViews, prompt for extra verification, or change web download behavior at any time. For official OAuth access and automated export uploads, use <span className="font-medium">Google Cloud API</span>. Optixel Studio never sees or stores your password; session cookies remain local until you clear the WebView session or disconnect.
+                      </p>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-[110px_1fr] items-center gap-2">
+                    <span className="text-neutral-400">Client ID</span>
+                    <input className={field} value={clientId} onChange={(e) => setClientId(e.target.value)} placeholder="….apps.googleusercontent.com" />
+                    <span className="text-neutral-400">Client secret</span>
+                    <input className={field} type="password" value={secret} onChange={(e) => setSecret(e.target.value)} />
+                  </div>
+                )}
               </div>
             )}
             {(source === "apple" || source === "amazon" || source === "adobe") && (
@@ -2335,6 +2946,7 @@ export function RemoteDialog({ source, settings, setSettings, onClose }: { sourc
               {source === "immich" &&
                 "Create a key in Immich under Account Settings → API Keys with album.read, asset.read, asset.view, asset.download, asset.upload, asset.update and stack.create. Stored securely in OS keychain."}
               {source === "google" &&
+                googleMode === "oauth" &&
                 "In Google Cloud Console, enable the Photos Picker API (and Photos Library API to upload), create an OAuth client of type Desktop app. Signing in opens your browser."}
               {source === "apple" &&
                 "Connect your Apple Photos Library (.photoslibrary package) or iCloud Photos sync directory. Photos and RAW originals are indexed non-destructively; exports can be saved directly back."}
@@ -2457,9 +3069,68 @@ export function RemoteDialog({ source, settings, setSettings, onClose }: { sourc
               </div>
             )}
             {source === "google" && (
-              <p>
-                Signed in with Google Photos. Pick photos opens the picker in your browser. Picked photos download into your catalog and can be developed.
-              </p>
+              <div className="space-y-3">
+                {settings.google_webview_enabled && !settings.google_client_id ? (
+                  <p className="leading-relaxed">
+                    Connected via <span className="text-neutral-100">Embedded WebView</span>{" "}
+                    <span className="inline-block rounded border border-[var(--tint-amber-border)] bg-[var(--tint-amber-bg)] px-1 py-px align-middle text-[9px] font-semibold uppercase tracking-wide text-[var(--tint-amber-text)]">
+                      Experimental
+                    </span>{" "}
+                    (<span className="font-mono text-neutral-200">photos.google.com</span>). Downloads (single photos or multi-photo ZIPs via <span className="font-mono text-neutral-200">Shift+D</span>) are automatically imported into your Google Photos folder and can be opened directly in Develop.
+                  </p>
+                ) : (
+                  <p className="leading-relaxed">
+                    Signed in with Google Photos API. Pick photos opens the picker in your browser. Picked photos download into your catalog and can be developed.
+                  </p>
+                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  <Btn
+                    disabled={!!busy}
+                    onClick={async () => {
+                      setError("");
+                      setInfoMsg("");
+                      try {
+                        if (onGoogleWebviewConnected) {
+                          onClose();
+                          onGoogleWebviewConnected();
+                        } else {
+                          await api.googleWebviewOpen();
+                          onClose();
+                        }
+                      } catch (e) {
+                        setError(String(e));
+                      }
+                    }}
+                  >
+                    {settings.google_client_id ? "Open Embedded WebView" : "Open in Library"}
+                  </Btn>
+                  <Btn
+                    disabled={!!busy}
+                    onClick={async () => {
+                      setBusy("Clearing WebView session…");
+                      setError("");
+                      setInfoMsg("");
+                      try {
+                        await api.googleWebviewClearSession();
+                        setInfoMsg("WebView session cleared. Next open will ask you to sign in again.");
+                      } catch (e) {
+                        setError(String(e));
+                      }
+                      setBusy("");
+                    }}
+                  >
+                    Clear WebView Session
+                  </Btn>
+                </div>
+                {infoMsg && <p className="text-[11px] text-emerald-400">{infoMsg}</p>}
+                {settings.google_webview_enabled && !settings.google_client_id && (
+                  <div className="rounded-md border border-[var(--tint-amber-border)] bg-[var(--tint-amber-bg)] p-2.5 text-[11px] leading-relaxed text-[var(--tint-amber-text)]">
+                    <span className="font-semibold">Disclaimer:</span> Embedded WebView provides unofficial third-party access to{" "}
+                    <span className="font-mono">photos.google.com</span> subject to Google&apos;s Terms of Service. Session cookies are stored locally only and can be removed via{" "}
+                    <span className="font-medium">Clear WebView Session</span> or <span className="font-medium">Disconnect</span>.
+                  </div>
+                )}
+              </div>
             )}
             {source === "apple" && (
               <p>
@@ -2491,7 +3162,9 @@ export function RemoteDialog({ source, settings, setSettings, onClose }: { sourc
               {source === "immich"
                 ? "Connect"
                 : source === "google"
-                  ? "Sign in with Google"
+                  ? googleMode === "webview"
+                    ? "Open Google Photos WebView"
+                    : "Sign in with Google"
                   : `Connect ${titles[source]}`}
             </Btn>
           )}

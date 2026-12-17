@@ -194,6 +194,7 @@ export function Develop(p: Props) {
   const [profileStrength, setProfileStrength] = useState<number>(100);
   const [hist, setHist] = useState<Uint32Array[] | null>(null);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
+  const [confirmClearHistory, setConfirmClearHistory] = useState(false);
   const [before, setBefore] = useState(false);
   const [compareMode, setCompareMode] = useState<CompareMode>("off");
   const [compareOrientation, setCompareOrientation] = useState<CompareOrientation>("horizontal");
@@ -358,6 +359,7 @@ export function Develop(p: Props) {
     let live = true;
     const cached = sessionCache.current[id];
     setError(null);
+    setConfirmClearHistory(false);
     if (cached) {
       setDev(cached.dev);
       setHistory(cached.history);
@@ -455,6 +457,18 @@ export function Develop(p: Props) {
     },
     [dev, flush, p, copyNameInput],
   );
+
+  const handleClearHistory = useCallback(async () => {
+    if (id == null) return;
+    try {
+      await flush();
+      await api.clearPhotoHistory(id);
+      setConfirmClearHistory(false);
+      await refreshHistory(id);
+    } catch (e) {
+      setError(`Remove all history failed: ${e}`);
+    }
+  }, [id, flush, refreshHistory]);
 
   useEffect(() => {
     if (!dev) return;
@@ -1662,41 +1676,42 @@ export function Develop(p: Props) {
         </div>
       )}
       {adjustingAngle && (angleGuideH || angleGuideV) && !showBefore && (
-        <svg
-          viewBox="0 0 1 1"
-          preserveAspectRatio="none"
-          className="pointer-events-none absolute inset-0 z-10 h-full w-full"
-          style={{ filter: "drop-shadow(0 0 1px rgba(0,0,0,0.85))" }}
-        >
+        <div className="pointer-events-none absolute inset-0 z-20 overflow-hidden">
           {angleGuideH &&
             [1, 2, 3, 4, 5, 6, 7].map((i) => (
-              <line
+              <div
                 key={`h${i}`}
-                x1={0}
-                y1={i / 8}
-                x2={1}
-                y2={i / 8}
-                stroke="rgba(255,255,255,0.75)"
-                strokeWidth={1}
-                strokeDasharray="2 3"
-                vectorEffect="non-scaling-stroke"
+                className={`absolute left-0 right-0 border-t ${
+                  i === 4
+                    ? "border-solid border-white/95"
+                    : adjustingAngle
+                      ? "border-dashed border-white/80"
+                      : "border-dashed border-white/60"
+                }`}
+                style={{
+                  top: `${(i / 8) * 100}%`,
+                  boxShadow: "0 0 2px rgba(0,0,0,0.85), 0 1px 0 rgba(0,0,0,0.45)",
+                }}
               />
             ))}
           {angleGuideV &&
             [1, 2, 3, 4, 5, 6, 7].map((i) => (
-              <line
+              <div
                 key={`v${i}`}
-                x1={i / 8}
-                y1={0}
-                x2={i / 8}
-                y2={1}
-                stroke="rgba(255,255,255,0.75)"
-                strokeWidth={1}
-                strokeDasharray="2 3"
-                vectorEffect="non-scaling-stroke"
+                className={`absolute top-0 bottom-0 border-l ${
+                  i === 4
+                    ? "border-solid border-white/95"
+                    : adjustingAngle
+                      ? "border-dashed border-white/80"
+                      : "border-dashed border-white/60"
+                }`}
+                style={{
+                  left: `${(i / 8) * 100}%`,
+                  boxShadow: "0 0 2px rgba(0,0,0,0.85), 1px 0 0 rgba(0,0,0,0.45)",
+                }}
               />
             ))}
-        </svg>
+        </div>
       )}
       {mask && handlesOn && !showBefore && tool !== "crop" && (
         <svg className="pointer-events-none absolute inset-0 h-full w-full overflow-visible" style={{ filter: "drop-shadow(0 0 1px #000)" }}>
@@ -1778,7 +1793,52 @@ export function Develop(p: Props) {
   return (
     <div className="flex min-h-0 flex-1">
       <aside className="flex w-56 shrink-0 flex-col overflow-y-auto border-r border-neutral-800 bg-neutral-900">
-        <Panel title="History" right={<span className="text-[10px] font-normal normal-case text-neutral-500">⌘Z / ⇧⌘Z</span>}>
+        <Panel
+          title="History"
+          right={
+            <span className="flex items-center gap-1.5">
+              {history.length > 1 && (
+                <button
+                  type="button"
+                  title="Remove all other history steps and keep current edit"
+                  className="text-[10px] font-normal normal-case text-rose-500 hover:text-rose-400 cursor-pointer"
+                  onClick={() => setConfirmClearHistory((v) => !v)}
+                >
+                  Remove all
+                </button>
+              )}
+              <span className="text-[10px] font-normal normal-case text-neutral-500">⌘Z/⇧⌘Z</span>
+            </span>
+          }
+        >
+          {confirmClearHistory && history.length > 1 && (
+            <div
+              className="mb-2 flex flex-col gap-1.5 rounded border p-2 text-[10px]"
+              style={{
+                backgroundColor: "var(--tint-red-bg)",
+                borderColor: "var(--tint-red-border)",
+                color: "var(--tint-red-text)",
+              }}
+            >
+              <span>Keep current edit &amp; remove {history.length - 1} steps?</span>
+              <div className="flex items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setConfirmClearHistory(false)}
+                  className="rounded px-2 py-0.5 text-[10px] text-neutral-300 hover:bg-neutral-800"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleClearHistory()}
+                  className="rounded bg-rose-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-rose-500"
+                >
+                  Remove all
+                </button>
+              </div>
+            </div>
+          )}
           <div className="max-h-80 space-y-px overflow-y-auto">
             {history.map((h) => (
               <div
@@ -3014,7 +3074,14 @@ export function Develop(p: Props) {
               </Btn>
             </Panel>
 
-            <TransformPanel {...W} tool={tool} setTool={setTool} upright={(m) => upright(m)} />
+            <TransformPanel
+              {...W}
+              tool={tool}
+              setTool={setTool}
+              upright={(m) => upright(m)}
+              onAdjustStart={() => setAdjustingAngle(true)}
+              onAdjustEnd={() => setAdjustingAngle(false)}
+            />
             <LensPanel {...W} autoCa={autoCa} />
           </>
         )}

@@ -612,6 +612,48 @@ pub fn delete_history_step(c: &Connection, id: i64, hid: i64) -> Result<Option<D
     Ok(new_dev)
 }
 
+/// Clears all undo/redo history steps for `id`, keeping only the current active step.
+pub fn clear_photo_history(c: &Connection, id: i64) -> Result<usize, String> {
+    let pos: Option<i64> = c
+        .query_row("SELECT history_pos FROM photos WHERE id = ?", [id], |r| r.get(0))
+        .map_err(|_| format!("photo {id} not found"))?;
+    let count: i64 = c
+        .query_row("SELECT COUNT(*) FROM history WHERE photo_id = ?", [id], |r| r.get(0))
+        .map_err(es)?;
+    if count <= 1 {
+        return Ok(0);
+    }
+
+    let keep_id: Option<i64> = match pos {
+        Some(p) => {
+            let exists: Option<i64> = c
+                .query_row("SELECT id FROM history WHERE id = ? AND photo_id = ?", params![p, id], |r| r.get(0))
+                .ok();
+            match exists {
+                Some(id_ok) => Some(id_ok),
+                None => c
+                    .query_row("SELECT MAX(id) FROM history WHERE photo_id = ?", [id], |r| r.get(0))
+                    .map_err(es)?,
+            }
+        }
+        None => c
+            .query_row("SELECT MAX(id) FROM history WHERE photo_id = ?", [id], |r| r.get(0))
+            .map_err(es)?,
+    };
+
+    let Some(keep_id) = keep_id else {
+        return Ok(0);
+    };
+
+    let deleted = c
+        .execute("DELETE FROM history WHERE photo_id = ? AND id != ?", params![id, keep_id])
+        .map_err(es)?;
+
+    c.execute("UPDATE photos SET history_pos = ? WHERE id = ?", params![keep_id, id])
+        .map_err(es)?;
+    Ok(deleted)
+}
+
 /// Undo steps: every history step but each photo's current one.
 const PAST_STEPS: &str = "FROM history WHERE id NOT IN (SELECT history_pos FROM photos WHERE history_pos IS NOT NULL)";
 
@@ -1796,5 +1838,45 @@ mod tests {
         assert_eq!(ids("filename", "desc"), vec![3, 1, 2], "case-insensitive filename desc");
         assert_eq!(ids("rating", "desc"), vec![2, 1, 3], "highest rating first");
         assert_eq!(ids("camera", "asc"), vec![2, 1, 3], "camera asc with NULL last");
+    }
+
+    #[test]
+    fn test_clear_photo_history() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+
+        c.execute(
+            "INSERT INTO photos (id, path, folder, filename, width, height) VALUES (1, '/photos/a.jpg', '/photos', 'a.jpg', 6000, 4000)",
+            [],
+        )
+        .unwrap();
+
+        let mut d = Develop::default();
+        save_develop(&c, 1, &d, "Import").unwrap();
+        assert_eq!(clear_photo_history(&c, 1).unwrap(), 0);
+
+        d.basic_tone.exposure = 0.5;
+        save_develop(&c, 1, &d, "Exposure +0.5").unwrap();
+        let active_hid = history(&c, 1).unwrap()[0]["id"].as_i64().unwrap();
+
+        d.basic_tone.contrast = 25.0;
+        save_develop(&c, 1, &d, "Contrast +25").unwrap();
+
+        // Jump back to the middle step so both an earlier undo step ("Import") and a later redo step ("Contrast +25") exist
+        goto(&c, 1, active_hid).unwrap();
+        assert_eq!(history(&c, 1).unwrap().len(), 3);
+
+        let removed = clear_photo_history(&c, 1).unwrap();
+        assert_eq!(removed, 2);
+
+        let h = history(&c, 1).unwrap();
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0]["id"].as_i64().unwrap(), active_hid);
+        assert_eq!(h[0]["label"], "Exposure +0.5");
+        assert!(h[0]["current"].as_bool().unwrap());
+
+        let cur = get_develop(&c, 1).unwrap();
+        assert_eq!(cur.basic_tone.exposure, 0.5);
+        assert_eq!(cur.basic_tone.contrast, 0.0);
     }
 }

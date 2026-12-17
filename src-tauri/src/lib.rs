@@ -62,6 +62,9 @@ pub struct Settings {
     pub immich_albums: Option<Vec<String>>,
     /// OAuth client of the signed-in Google account; secret and refresh token are in the keychain.
     pub google_client_id: String,
+    /// Whether Google Photos is connected via the embedded WebView window (photos.google.com, no API key).
+    #[serde(default)]
+    pub google_webview_enabled: bool,
     /// Apple Photos Library or iCloud Photos sync path.
     pub apple_photos_path: String,
     /// Amazon Photos sync folder path or endpoint.
@@ -110,6 +113,7 @@ impl Default for Settings {
             immich_show_all: true,
             immich_albums: None,
             google_client_id: String::new(),
+            google_webview_enabled: false,
             apple_photos_path: String::new(),
             amazon_photos_path: String::new(),
             adobe_cloud_path: String::new(),
@@ -1258,6 +1262,13 @@ fn delete_history(core: St, id: i64, hid: i64) -> Result<Option<Develop>, String
 }
 
 #[tauri::command(async)]
+fn clear_photo_history(core: St, id: i64) -> Result<usize, String> {
+    let n = catalog::clear_photo_history(&core.db(), id)?;
+    core.emit("catalog-changed", json!({}));
+    Ok(n)
+}
+
+#[tauri::command(async)]
 fn undo_redo(core: St, id: i64, dir: i32) -> Result<Option<Develop>, String> {
     let d = catalog::step(&core.db(), id, dir)?;
     if let Some(d) = &d {
@@ -1309,6 +1320,7 @@ fn save_settings(core: St, mut settings: Settings) -> Result<(), String> {
         settings.clouds = std::mem::take(&mut s.clouds);
         settings.immich_url = std::mem::take(&mut s.immich_url);
         settings.google_client_id = std::mem::take(&mut s.google_client_id);
+        settings.google_webview_enabled = s.google_webview_enabled;
         settings.apple_photos_path = std::mem::take(&mut s.apple_photos_path);
         settings.amazon_photos_path = std::mem::take(&mut s.amazon_photos_path);
         settings.adobe_cloud_path = std::mem::take(&mut s.adobe_cloud_path);
@@ -1651,6 +1663,96 @@ fn google_import(core: St) -> Result<Value, String> {
     remote::google_import(core.inner())
 }
 
+#[tauri::command(async)]
+fn google_webview_connect(core: St, app: tauri::AppHandle) -> Result<Settings, String> {
+    remote::google_webview_connect(core.inner(), &app)
+}
+
+#[tauri::command(async)]
+fn google_webview_open(core: St, app: tauri::AppHandle) -> Result<(), String> {
+    remote::google_webview_open(core.inner(), &app)
+}
+
+#[tauri::command(async)]
+fn google_webview_clear_session(core: St, app: tauri::AppHandle) -> Result<(), String> {
+    remote::google_webview_clear_session(&core, &app)
+}
+
+#[tauri::command]
+fn google_webview_state(app: tauri::AppHandle) -> remote::GoogleWebviewState {
+    remote::google_webview_state(&app)
+}
+
+#[tauri::command(async)]
+fn google_webview_navigate(
+    core: St,
+    app: tauri::AppHandle,
+    target: String,
+    query: Option<String>,
+) -> Result<remote::GoogleWebviewState, String> {
+    remote::google_webview_navigate(core.inner(), &app, &target, query.as_deref())
+}
+
+#[tauri::command(async)]
+fn google_webview_trigger_download(app: tauri::AppHandle, open_in_develop: Option<bool>) -> Result<(), String> {
+    remote::google_webview_trigger_download(&app, open_in_develop.unwrap_or(false))
+}
+
+#[tauri::command(async)]
+fn google_webview_reload(app: tauri::AppHandle) -> Result<(), String> {
+    remote::google_webview_reload(&app)
+}
+
+#[tauri::command(async)]
+fn google_webview_tile(core: St, app: tauri::AppHandle) -> Result<(), String> {
+    remote::google_webview_tile(core.inner(), &app)
+}
+
+#[tauri::command(async)]
+fn google_webview_close(core: St, app: tauri::AppHandle) -> Result<(), String> {
+    remote::google_webview_close(&core, &app);
+    Ok(())
+}
+
+#[tauri::command(async)]
+fn google_webview_dock(
+    core: St,
+    app: tauri::AppHandle,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    target: Option<String>,
+    query: Option<String>,
+) -> Result<remote::GoogleWebviewState, String> {
+    let url = match target {
+        Some(t) => Some(remote::build_google_webview_url(&t, query.as_deref())?),
+        None => None,
+    };
+    remote::google_webview_dock(core.inner(), &app, x, y, width, height, url)
+}
+
+#[tauri::command(async)]
+fn google_webview_set_bounds(
+    app: tauri::AppHandle,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    remote::google_webview_set_bounds(&app, x, y, width, height)
+}
+
+#[tauri::command(async)]
+fn google_webview_set_visible(core: St, app: tauri::AppHandle, visible: bool) -> Result<(), String> {
+    remote::google_webview_set_visible(&core, &app, visible)
+}
+
+#[tauri::command(async)]
+fn google_webview_undock(core: St, app: tauri::AppHandle) -> Result<remote::GoogleWebviewState, String> {
+    remote::google_webview_undock(core.inner(), &app)
+}
+
 #[tauri::command]
 fn apple_detect() -> Value {
     remote::apple_detect()
@@ -1697,7 +1799,11 @@ fn adobe_import(core: St) -> Result<Value, String> {
 }
 
 #[tauri::command]
-fn remote_disconnect(core: St, source: String) -> Result<Settings, String> {
+fn remote_disconnect(core: St, app: tauri::AppHandle, source: String) -> Result<Settings, String> {
+    if source == "google" {
+        let _ = remote::google_webview_clear_session(&core, &app);
+        remote::google_webview_close(&core, &app);
+    }
     remote::disconnect(&core, &source)
 }
 
@@ -2014,6 +2120,7 @@ pub fn run() {
             get_history,
             goto_history,
             delete_history,
+            clear_photo_history,
             undo_redo,
             export_photos,
             get_settings,
@@ -2039,6 +2146,19 @@ pub fn run() {
             immich_open,
             google_connect,
             google_import,
+            google_webview_connect,
+            google_webview_open,
+            google_webview_clear_session,
+            google_webview_state,
+            google_webview_navigate,
+            google_webview_trigger_download,
+            google_webview_reload,
+            google_webview_tile,
+            google_webview_close,
+            google_webview_dock,
+            google_webview_set_bounds,
+            google_webview_set_visible,
+            google_webview_undock,
             apple_detect,
             apple_connect,
             apple_import,

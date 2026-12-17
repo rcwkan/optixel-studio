@@ -1,6 +1,6 @@
 [package]
 name = "optixel-studio"
-version = "0.4.3"
+version = "0.5.0"
 description = "Optixel Studio: non-destructive RAW processor and DAM with a built-in MCP server"
 authors = ["Optixel Studio contributors"]
 license = "MIT"
@@ -21,7 +21,7 @@ cc = { version = "1.1", features = ["parallel"] }
 naga = { version = "30.0.1", features = ["wgsl-in", "spv-out"] }
 
 [dependencies]
-tauri = { version = "2", features = ["protocol-asset"] }
+tauri = { version = "2", features = ["protocol-asset", "unstable"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri-plugin-dialog = "2"

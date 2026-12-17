@@ -269,6 +269,7 @@ export type Settings = {
   immich_show_all?: boolean;
   immich_albums?: string[] | null;
   google_client_id: string;
+  google_webview_enabled?: boolean;
   apple_photos_path?: string;
   amazon_photos_path?: string;
   adobe_cloud_path?: string;
@@ -451,6 +452,17 @@ export type DuplicateResult = {
   cancelled: boolean;
 };
 export type Source = "immich" | "google" | "apple" | "amazon" | "adobe";
+export type GoogleWebviewSection = "photos" | "favorites" | "albums" | "album" | "recent" | "search" | "other";
+export type GoogleWebviewMode = "docked" | "window";
+export type GoogleWebviewState = {
+  open: boolean;
+  visible: boolean;
+  mode: GoogleWebviewMode;
+  url: string;
+  title: string;
+  album: string | null;
+  section: GoogleWebviewSection;
+};
 export type ImmichAlbum = { id: string; name: string; count: number };
 export type RemoteImport = { folder: string; imported: number; skipped: number; failed: number; error: string | null };
 export type AppInfo = { data_dir: string; thumbs_dir: string; exe: string | null; mcp_url: string; mcp_status: string };
@@ -506,7 +518,7 @@ export type FocusPeakingResult = {
   /** of the eyes when the face scan found faces, else of the frame */
   focus_score: number;
   faces: number;
-  /** eye aspect ratio of the most closed face, from its landmarks; null without faces or the landmark model */
+  /** eye aspect ratio of the most closed face, from its landmarks; null when no eyes could be read, or without the face mesh model */
   eye_openness: number | null;
   blink_detected: boolean | null;
   overlay_data_url: string;
@@ -753,6 +765,7 @@ export const api = {
   history: (id: number) => invoke<HistoryEntry[]>("get_history", { id }),
   gotoHistory: (id: number, hid: number) => invoke<Develop>("goto_history", { id, hid }),
   deleteHistory: (id: number, hid: number) => invoke<Develop | null>("delete_history", { id, hid }),
+  clearPhotoHistory: (id: number) => invoke<number>("clear_photo_history", { id }),
   undoRedo: (id: number, dir: number) => invoke<Develop | null>("undo_redo", { id, dir }),
   export: (req: ExportReq) => invoke<string[]>("export_photos", { req }),
   settings: () => invoke<Settings>("get_settings"),
@@ -784,6 +797,32 @@ export const api = {
   immichOpen: (album: string | null, page: number, order?: SortDir) => invoke<{ next: number | null }>("immich_open", { album, page, order }),
   googleConnect: (clientId: string, clientSecret: string) => invoke<Settings>("google_connect", { clientId, clientSecret }),
   googleImport: () => invoke<RemoteImport>("google_import"),
+  googleWebviewConnect: () => invoke<Settings>("google_webview_connect"),
+  googleWebviewOpen: () => invoke<void>("google_webview_open"),
+  googleWebviewClearSession: () => invoke<void>("google_webview_clear_session"),
+  googleWebviewState: () => invoke<GoogleWebviewState>("google_webview_state"),
+  googleWebviewNavigate: (target: "photos" | "favorites" | "albums" | "recent" | "search", query?: string) =>
+    invoke<GoogleWebviewState>("google_webview_navigate", { target, query: query ?? null }),
+  googleWebviewTriggerDownload: (openInDevelop = false) =>
+    invoke<void>("google_webview_trigger_download", { openInDevelop }),
+  googleWebviewReload: () => invoke<void>("google_webview_reload"),
+  googleWebviewTile: () => invoke<void>("google_webview_tile"),
+  googleWebviewClose: () => invoke<void>("google_webview_close"),
+  googleWebviewDock: (
+    bounds: { x: number; y: number; width: number; height: number },
+    target?: "photos" | "favorites" | "albums" | "recent" | "search",
+    query?: string,
+  ) =>
+    invoke<GoogleWebviewState>("google_webview_dock", {
+      ...bounds,
+      target: target ?? null,
+      query: query ?? null,
+    }),
+  googleWebviewSetBounds: (bounds: { x: number; y: number; width: number; height: number }) =>
+    invoke<void>("google_webview_set_bounds", bounds),
+  googleWebviewSetVisible: (visible: boolean) =>
+    invoke<void>("google_webview_set_visible", { visible }),
+  googleWebviewUndock: () => invoke<GoogleWebviewState>("google_webview_undock"),
   appleDetect: () => invoke<{ found: boolean; default_path: string }>("apple_detect"),
   appleConnect: (path: string) => invoke<Settings>("apple_connect", { path }),
   appleImport: () => invoke<RemoteImport>("apple_import"),

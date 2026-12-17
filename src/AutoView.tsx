@@ -83,7 +83,7 @@ export const FUNCS: { id: AutoFunction; title: string; short: string; icon: stri
       { kind: "slider", k: "ai_weight", label: "AI share of the score", min: 0, max: 100, unit: "%", when: on("ai_quality") },
       { kind: "check", k: "reject_low_quality", label: "Reject low-quality photos (AI)", when: on("ai_quality") },
       { kind: "slider", k: "quality_threshold", label: "Low quality below", min: 0, max: 100, when: (s) => !!s.ai_quality && !!s.reject_low_quality, hint: "AI technical quality 0–100: sharp, clean photos score about 55–75, blurred ones under 40" },
-      { kind: "check", k: "reject_blinks", label: "Reject closed eyes", hint: "Needs the face scan and the 2DFAN4 eye landmark model (Settings → AI models → People)" },
+      { kind: "check", k: "reject_blinks", label: "Reject closed eyes", hint: "Needs the MediaPipe Face Mesh model (Settings → AI models → People)" },
       { kind: "heading", label: "Catalog" },
       { kind: "check", k: "labels", label: "Colour labels", hint: "Green picks, yellow borderline, red rejects" },
       { kind: "check", k: "ai_keywords", label: "Subject and scene keywords from the AI provider", hint: "One request per photo" },

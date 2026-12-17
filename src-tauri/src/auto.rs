@@ -583,11 +583,13 @@ fn sizes(detail: &str, full: u32) -> (u32, u32) {
     }
 }
 
-/// Measurement key: the analysis version, size and the file's size and date (Immich assets never change).
+/// Measurement key: the analysis version, size and the file's size and date. Immich assets never change, but the
+/// small preview says less than the original does once that is downloaded.
 /// What a cached measurement depends on: the analysis, the detail asked for, the file, and its faces (a face
 /// scan after the measurement changes the eyes it looks at).
-fn stamp(p: &Photo, detail: &str, faces: usize) -> String {
+fn stamp(core: &Core, p: &Photo, detail: &str, faces: usize) -> String {
     let file = match remote::immich_id(&p.path) {
+        Some(id) if remote::immich_cached(core, id).is_none() => "immich-preview".to_string(),
         Some(_) => "immich".to_string(),
         None => fs::metadata(&p.path)
             .map(|m| format!("{}:{}", m.len(), m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())))
@@ -598,7 +600,7 @@ fn stamp(p: &Photo, detail: &str, faces: usize) -> String {
 
 /// The photo as the analysis sees it: a RAW's embedded preview when large enough (else the RAW itself), an
 /// image file, or for an Immich photo not opened yet the server's preview.
-fn picture(core: &Core, p: &Photo, edge: u32) -> Result<DynamicImage, String> {
+pub(crate) fn picture(core: &Core, p: &Photo, edge: u32) -> Result<DynamicImage, String> {
     if let Some(asset) = remote::immich_id(&p.path) {
         return match remote::immich_cached(core, asset) {
             Some(file) => picture_of(core, &file, edge),
@@ -608,7 +610,7 @@ fn picture(core: &Core, p: &Photo, edge: u32) -> Result<DynamicImage, String> {
     picture_of(core, Path::new(&p.path), edge)
 }
 
-fn picture_of(core: &Core, path: &Path, edge: u32) -> Result<DynamicImage, String> {
+pub(crate) fn picture_of(core: &Core, path: &Path, edge: u32) -> Result<DynamicImage, String> {
     if !develop::is_raw(path) {
         return develop::decode_std(path);
     }
@@ -637,7 +639,7 @@ fn measure(core: &Core, p: &Photo, detail: &str, subject: Option<[f32; 4]>) -> R
     let (tech_id, aes_id) = crate::quality::active(&core.dir(), &chosen_q, &chosen_a);
     let key = format!(
         "{}/l{}/q{}/a{}",
-        stamp(p, detail, eyes.len()),
+        stamp(core, p, detail, eyes.len()),
         landmarks as u8,
         tech_id.unwrap_or("none"),
         aes_id.unwrap_or("none")
@@ -1886,6 +1888,20 @@ mod tests {
         assert_eq!(catalog::merge_keywords("trip, Beach", &["beach".into(), "sunset".into()]), "trip, Beach, sunset");
     }
 
+    /// The preview an Immich photo is first measured on is too small for most eyes: its original is measured again.
+    #[test]
+    fn a_downloaded_immich_photo_is_measured_again() {
+        let dir = std::env::temp_dir().join(format!("ols-stamp-test-{}", crate::new_token()));
+        let core = Core::open(dir.clone()).unwrap();
+        let id = catalog::add_photo(&core.db(), "immich://u1", "immich", "IMG_1.jpg", &Default::default(), &Default::default()).unwrap().unwrap();
+        let p = core.photo(id).unwrap();
+        let preview = stamp(&core, &p, "screen", 0);
+        fs::create_dir_all(remote::originals_dir(&core)).unwrap();
+        fs::write(remote::originals_dir(&core).join("IMG_1_u1.jpg"), [0u8; 7]).unwrap();
+        assert_ne!(stamp(&core, &p, "screen", 0), preview);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// End to end on a temporary catalog: a sharp photo and two near copies of a blurred one, culled, then
     /// searched for blur and duplicates, edited, masked and enhanced.
     #[test]
@@ -1918,7 +1934,7 @@ mod tests {
         assert_eq!(soft.flag, -1, "blurred photo not rejected: {r}");
         assert!(sharp.keywords.contains("horizontal") && soft.keywords.contains("blurry"), "{} / {}", sharp.keywords, soft.keywords);
         let (tech_id, aes_id) = crate::quality::active(&core.dir(), "", "");
-        assert!(catalog::analysis(&core.db(), &sharp.path, &format!("{}/l{}/q{}/a{}", stamp(&sharp, "full", 0), crate::aimodel::model_file(&core.dir(), "face-landmarks-2dfan4", crate::faceswap::LANDMARKS).is_some() as u8, tech_id.unwrap_or("none"), aes_id.unwrap_or("none"))).is_some(), "measurements are cached");
+        assert!(catalog::analysis(&core.db(), &sharp.path, &format!("{}/l{}/q{}/a{}", stamp(&core, &sharp, "full", 0), crate::aimodel::model_file(&core.dir(), "face-landmarks-2dfan4", crate::faceswap::LANDMARKS).is_some() as u8, tech_id.unwrap_or("none"), aes_id.unwrap_or("none"))).is_some(), "measurements are cached");
 
         let r = run(&core, "blur", &ids, &json!({ "detail": "full", "action": "label" }), &job).unwrap();
         assert_eq!(r["found"], 2, "{r}");

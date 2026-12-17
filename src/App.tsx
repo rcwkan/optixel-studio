@@ -2,7 +2,7 @@ import { listen } from "@tauri-apps/api/event";
 import { ask, open } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Log } from "./Agent";
-import { api, AppInfo, AutoFunction, AutoResult, CloudFolder, Culling, Develop as Dev, DuplicateOptions, DuplicateResult, Filter, FolderLoading, forgetRoot, getFirstFolder, loadLastFolder, loadRoots, rememberLastFolder, rememberRoot, JobProgress, LABELS, NetworkDrive, Photo, Place, setThumbsDir, Settings, SortBy, SortDir, Source, UpdateInfo } from "./api";
+import { api, AppInfo, AutoFunction, AutoResult, CloudFolder, Culling, Develop as Dev, DuplicateOptions, DuplicateResult, Filter, FolderLoading, forgetRoot, getFirstFolder, GoogleWebviewState, loadLastFolder, loadRoots, rememberLastFolder, rememberRoot, JobProgress, LABELS, NetworkDrive, Photo, Place, setThumbsDir, Settings, SortBy, SortDir, Source, UpdateInfo } from "./api";
 import { AutoJobsStore, FUNCS, resultIds } from "./AutoView";
 import { AiTaskState, Develop } from "./Develop";
 import { ExportDialog, Library, RemoteDialog, SelectMods } from "./Library";
@@ -105,6 +105,17 @@ export default function App() {
   workingPhotosMapRef.current = workingPhotosMap;
   const [aiTasks, setAiTasks] = useState<Record<number, AiTaskState>>({});
   const [initialLoading, setInitialLoading] = useState(true);
+  const [googleWebview, setGoogleWebview] = useState<GoogleWebviewState>({
+    open: false,
+    visible: false,
+    mode: "docked",
+    url: "",
+    title: "",
+    album: null,
+    section: "photos",
+  });
+  const [dockGoogleRev, setDockGoogleRev] = useState(0);
+  const [lastGoogleImportedIds, setLastGoogleImportedIds] = useState<number[]>([]);
 
   // App software updater states
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
@@ -259,6 +270,7 @@ export default function App() {
       setTimeout(() => {
         if (mounted) setInitialLoading(false);
       }, 200);
+      api.googleWebviewState().then((s) => mounted && setGoogleWebview(s)).catch(() => {});
     })();
 
     const handleContextMenu = (e: MouseEvent) => {
@@ -306,6 +318,52 @@ export default function App() {
         setLoadingFolder((cur) => (cur ? { ...cur, progress: e.payload } : cur));
       }),
       listen<string>("remote-error", (e) => setStatus(e.payload)),
+      listen<GoogleWebviewState>("google-webview-state", (e) => setGoogleWebview(e.payload)),
+      listen<{ phase: string; filename?: string; album?: string | null; message?: string }>("google-webview-status", (e) => {
+        const { phase, filename, message: msg } = e.payload;
+        if (phase === "downloading") {
+          setStatus(`Google Photos: downloading ${filename ?? "file"}…`);
+        } else if (phase === "skipped") {
+          setStatus(`Google Photos: skipped unsupported file ${filename ?? ""}`.trim());
+          setTimeout(() => setStatus(""), 5000);
+        } else if (phase === "error") {
+          setStatus(msg || "Google Photos download failed");
+          setTimeout(() => setStatus(""), 6000);
+        }
+      }),
+      listen<{ folder: string; album?: string | null; imported: number; skipped: number; extracted: number; ids?: number[]; open_in_develop?: boolean }>("google-webview-imported", async (e) => {
+        const { imported, skipped, extracted, album, ids, open_in_develop } = e.payload;
+        const targetLabel = album ? `Google Photos › ${album}` : "Google Photos";
+        if (ids && ids.length > 0) {
+          setLastGoogleImportedIds(ids);
+        }
+        void reloadRef.current();
+        if (open_in_develop && ids && ids.length > 0) {
+          const fetched = (await Promise.all(ids.map((id) => api.photo(id).catch(() => null)))).filter(
+            (ph): ph is Photo => Boolean(ph),
+          );
+          if (fetched.length > 0) {
+            setWorkingPhotosMap((prev) => {
+              const next = { ...prev };
+              for (const ph of fetched) next[ph.id] = ph;
+              return next;
+            });
+          }
+          addWorkingImagesRef.current(ids, ids[0]);
+          void api.googleWebviewSetVisible(false);
+          setModule("develop");
+          setStatus(`Opened ${ids.length} photo(s) from ${targetLabel} in Develop`);
+        } else if (imported === 0 && skipped === 0) {
+          setStatus(`${targetLabel}: already in catalog`);
+        } else {
+          const notes = [
+            imported > 0 ? `Added ${imported} photo(s) to ${targetLabel}` : extracted > 0 ? `Saved ${extracted} file(s) to ${targetLabel}` : "",
+            skipped > 0 ? `${skipped} non-photo file(s) skipped` : "",
+          ].filter(Boolean);
+          setStatus(notes.join(", ") || `${targetLabel} import complete`);
+        }
+        setTimeout(() => setStatus(""), 6000);
+      }),
       listen<JobProgress>("job-progress", (e) =>
         setJobs((js) => {
           const { [e.payload.job]: _, ...rest } = js;
@@ -582,6 +640,25 @@ export default function App() {
     },
     [photos],
   );
+  const addWorkingImagesRef = useRef(addWorkingImages);
+  addWorkingImagesRef.current = addWorkingImages;
+
+  const openGoogleIdsInDevelop = async (ids: number[]) => {
+    if (!ids.length) return;
+    const fetched = (await Promise.all(ids.map((id) => api.photo(id).catch(() => null)))).filter(
+      (ph): ph is Photo => Boolean(ph),
+    );
+    if (fetched.length > 0) {
+      setWorkingPhotosMap((prev) => {
+        const next = { ...prev };
+        for (const ph of fetched) next[ph.id] = ph;
+        return next;
+      });
+    }
+    addWorkingImagesRef.current(ids, ids[0]);
+    void api.googleWebviewSetVisible(false);
+    setModule("develop");
+  };
 
   const openInDevelop = (targetId?: number) => {
     const toAdd =
@@ -785,6 +862,30 @@ export default function App() {
       await reloadRef.current();
     }
     setTimeout(() => setStatus(""), 8000);
+  };
+
+  const googleWebviewBlocked =
+    module !== "library" ||
+    initialLoading ||
+    Boolean(exportIds && exportIds.length > 0) ||
+    remote != null ||
+    compareOpen ||
+    confirmDelete != null ||
+    showUpdateModal;
+  useEffect(() => {
+    if (googleWebviewBlocked && googleWebview.open && googleWebview.mode === "docked") {
+      void api.googleWebviewSetVisible(false);
+    }
+  }, [googleWebviewBlocked, googleWebview.open, googleWebview.mode]);
+
+  const openGoogleWebview = async () => {
+    try {
+      await api.googleWebviewOpen();
+      setStatus("Opened Google Photos — download photos or ZIPs (Shift+D) to auto-import");
+      setTimeout(() => setStatus(""), 6000);
+    } catch (e) {
+      setStatus(`Google Photos: ${e}`);
+    }
   };
 
   const syncApple = async () => {
@@ -1312,6 +1413,16 @@ export default function App() {
           nextPage={nextPage}
           onLoadMore={loadMore}
           onPickGoogle={pickGoogle}
+          onOpenGoogleWebview={openGoogleWebview}
+          googleWebview={googleWebview}
+          dockGoogleRev={dockGoogleRev}
+          overlayBlocked={googleWebviewBlocked}
+          lastGoogleImportedIds={lastGoogleImportedIds}
+          onDevelopGoogleIds={openGoogleIdsInDevelop}
+          onStatus={(msg) => {
+            setStatus(msg);
+            setTimeout(() => setStatus((cur) => (cur === msg ? "" : cur)), 5000);
+          }}
           onSyncApple={syncApple}
           onSyncAmazon={syncAmazon}
           onSyncAdobe={syncAdobe}
@@ -1406,7 +1517,18 @@ export default function App() {
         />
       )}
       {exportIds && exportIds.length > 0 && <ExportDialog ids={exportIds} settings={settings} dest={exportDest(exportIds)} onClose={() => setExportIds(null)} />}
-      {remote && settings && <RemoteDialog source={remote} settings={settings} setSettings={setSettings} onClose={() => setRemote(null)} />}
+      {remote && settings && (
+        <RemoteDialog
+          source={remote}
+          settings={settings}
+          setSettings={setSettings}
+          onClose={() => setRemote(null)}
+          onGoogleWebviewConnected={() => {
+            setModule("library");
+            setDockGoogleRev((n) => n + 1);
+          }}
+        />
+      )}
       {compareOpen && selected.length >= 2 && (
         <CompareModal
           groups={[

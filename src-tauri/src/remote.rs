@@ -14,8 +14,9 @@ use base64::Engine;
 use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
-    fs, io,
+    collections::{HashMap, HashSet, VecDeque},
+    fs,
+    io::{self, Read},
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -24,12 +25,34 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tauri::{
+    AppHandle, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize, Rect,
+    Webview, WebviewBuilder, WebviewUrl, WebviewWindowBuilder,
+    webview::{DownloadEvent, NewWindowResponse},
+};
 
 const IMMICH_KEY: &str = "remote:immich";
 /// Keychain entry holding `{client_secret, refresh_token}`.
 const GOOGLE_KEY: &str = "remote:google-photos";
 const GOOGLE_TOKEN: &str = "https://oauth2.googleapis.com/token";
 const PICKER: &str = "https://photospicker.googleapis.com/v1";
+pub const GOOGLE_WEBVIEW_LABEL: &str = "google-photos-webview";
+pub const GOOGLE_WEBVIEW_CHILD_LABEL: &str = "google-photos-child";
+const GOOGLE_PHOTOS_WEB_URL: &str = "https://photos.google.com/";
+const GOOGLE_WEBVIEW_DATA_STORE_ID: [u8; 16] = *b"optixel-gphoto01";
+const MAX_ZIP_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_ZIP_ENTRIES: usize = 5_000;
+const MAX_ZIP_TOTAL_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
+#[cfg(target_os = "macos")]
+const GOOGLE_WEBVIEW_USER_AGENT: &str =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15";
+#[cfg(target_os = "windows")]
+const GOOGLE_WEBVIEW_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36 Edg/133.0.0.0";
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+const GOOGLE_WEBVIEW_USER_AGENT: &str =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15";
 
 const APPLE_KEY: &str = "remote:apple-photos";
 const AMAZON_KEY: &str = "remote:amazon-photos";
@@ -97,7 +120,10 @@ pub fn disconnect(core: &Core, source: &str) -> Result<Settings, String> {
         }
         "google" => {
             ai::set_key(GOOGLE_KEY, "")?;
-            update_settings(core, |s| s.google_client_id.clear())
+            update_settings(core, |s| {
+                s.google_client_id.clear();
+                s.google_webview_enabled = false;
+            })
         }
         "apple" => {
             ai::set_key(APPLE_KEY, "")?;
@@ -626,6 +652,1256 @@ pub fn google_import(core: &Arc<Core>) -> Result<Value, String> {
     })();
     let _ = agent.delete(&format!("{PICKER}/sessions/{id}")).header("Authorization", &bearer).call();
     res
+}
+
+// ---------------------------------------------------------------------------
+// Google Photos Embedded WebView (no API key required)
+// ---------------------------------------------------------------------------
+
+fn is_allowed_google_https_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "google.com"
+        || h.ends_with(".google.com")
+        || h == "googleusercontent.com"
+        || h.ends_with(".googleusercontent.com")
+        || h == "gstatic.com"
+        || h.ends_with(".gstatic.com")
+        || h == "googleapis.com"
+        || h.ends_with(".googleapis.com")
+        || h == "accounts.youtube.com"
+}
+
+/// Only allow Google Photos / Google Auth HTTPS pages (plus `about:blank` and same-origin `blob:` downloads)
+/// inside the external WebView.
+pub(crate) fn is_allowed_google_webview_url(url: &tauri::Url) -> bool {
+    if url.as_str() == "about:blank" {
+        return true;
+    }
+    if url.scheme() == "blob" {
+        let Some(inner_str) = url.as_str().strip_prefix("blob:") else {
+            return false;
+        };
+        let Ok(inner) = tauri::Url::parse(inner_str) else {
+            return false;
+        };
+        return inner.scheme() == "https" && inner.host_str().is_some_and(is_allowed_google_https_host);
+    }
+    url.scheme() == "https" && url.host_str().is_some_and(is_allowed_google_https_host)
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct GoogleWebviewState {
+    pub open: bool,
+    pub visible: bool,
+    /// `"docked"` (child WebView in Library) | `"window"` (floating WebviewWindow)
+    pub mode: String,
+    pub url: String,
+    pub title: String,
+    pub album: Option<String>,
+    pub section: String,
+}
+
+static GOOGLE_WEBVIEW_STATE: OnceLock<Mutex<GoogleWebviewState>> = OnceLock::new();
+
+fn webview_state_lock() -> &'static Mutex<GoogleWebviewState> {
+    GOOGLE_WEBVIEW_STATE.get_or_init(|| Mutex::new(GoogleWebviewState {
+        mode: "docked".into(),
+        section: "photos".into(),
+        ..Default::default()
+    }))
+}
+
+pub(crate) fn parse_google_webview_context(url: &str, title: &str) -> (String, Option<String>) {
+    let raw_path = tauri::Url::parse(url)
+        .map(|u| u.path().to_string())
+        .unwrap_or_default();
+    let mut path = raw_path.as_str();
+    if let Some(rest) = path.strip_prefix("/u/") {
+        if let Some(idx) = rest.find('/') {
+            let prefix = &rest[..idx];
+            if !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_digit()) {
+                path = &rest[idx..];
+            }
+        }
+    }
+    if path.starts_with("/album/") || path.starts_with("/share/") {
+        let mut cleaned = title.trim();
+        for suffix in [" - Google Photos", " – Google Photos", " — Google Photos"] {
+            if let Some(stripped) = cleaned.strip_suffix(suffix) {
+                cleaned = stripped.trim();
+                break;
+            }
+        }
+        let lower = cleaned.to_ascii_lowercase();
+        let is_generic = cleaned.is_empty()
+            || matches!(
+                lower.as_str(),
+                "google photos" | "photos" | "albums" | "favorites" | "search" | "explore" | "sign in" | "loading" | "untitled"
+            );
+        let album = if is_generic {
+            None
+        } else {
+            let s = safe_name(cleaned);
+            if s.is_empty() || s == "untitled" { None } else { Some(s) }
+        };
+        return ("album".into(), album);
+    }
+    if path.starts_with("/favorites") {
+        return ("favorites".into(), None);
+    }
+    if path.starts_with("/albums") {
+        return ("albums".into(), None);
+    }
+    if path.starts_with("/search/_tra_") {
+        return ("recent".into(), None);
+    }
+    if path.starts_with("/search") {
+        return ("search".into(), None);
+    }
+    if path.is_empty() || path == "/" || path.starts_with("/photo/") {
+        return ("photos".into(), None);
+    }
+    ("other".into(), None)
+}
+
+pub(crate) fn encode_url_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+pub(crate) fn build_google_webview_url(target: &str, query: Option<&str>) -> Result<tauri::Url, String> {
+    let raw = match target {
+        "photos" => GOOGLE_PHOTOS_WEB_URL.to_string(),
+        "favorites" => "https://photos.google.com/favorites".to_string(),
+        "albums" => "https://photos.google.com/albums".to_string(),
+        "recent" => "https://photos.google.com/search/_tra_".to_string(),
+        "search" => {
+            let q = query.unwrap_or("").trim();
+            if q.is_empty() {
+                "https://photos.google.com/search".to_string()
+            } else {
+                format!("https://photos.google.com/search/{}", encode_url_path_segment(q))
+            }
+        }
+        _ => return Err(format!("unknown Google Photos view '{target}'")),
+    };
+    let parsed = tauri::Url::parse(&raw).map_err(es)?;
+    if !is_allowed_google_webview_url(&parsed) {
+        return Err("disallowed Google Photos URL".into());
+    }
+    Ok(parsed)
+}
+
+fn update_webview_state(
+    core: &Core,
+    open: bool,
+    visible: bool,
+    mode: &str,
+    url: String,
+    title: String,
+) -> GoogleWebviewState {
+    let (section, album) = if open {
+        parse_google_webview_context(&url, &title)
+    } else {
+        ("photos".into(), None)
+    };
+    let next = GoogleWebviewState {
+        open,
+        visible,
+        mode: mode.into(),
+        url,
+        title,
+        album,
+        section,
+    };
+    {
+        let mut st = webview_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        *st = next.clone();
+    }
+    core.emit("google-webview-state", json!(next));
+    next
+}
+
+fn active_google_webview(app: &AppHandle) -> Option<(Webview, &'static str)> {
+    if let Some(wv) = app.get_webview(GOOGLE_WEBVIEW_CHILD_LABEL) {
+        Some((wv, "docked"))
+    } else if let Some(wv) = app.get_webview(GOOGLE_WEBVIEW_LABEL) {
+        Some((wv, "window"))
+    } else {
+        None
+    }
+}
+
+static GOOGLE_WEBVIEW_DEVELOP_NEXT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+fn develop_next_lock() -> &'static Mutex<Option<Instant>> {
+    GOOGLE_WEBVIEW_DEVELOP_NEXT.get_or_init(|| Mutex::new(None))
+}
+
+pub(crate) fn is_google_download_url(url: &tauri::Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let lower_host = host.to_ascii_lowercase();
+    if lower_host == "googleusercontent.com" || lower_host.ends_with(".googleusercontent.com") {
+        return true;
+    }
+    if lower_host == "photos.google.com" {
+        let path_lower = url.path().to_ascii_lowercase();
+        let query_lower = url.query().unwrap_or("").to_ascii_lowercase();
+        return path_lower.contains("download") || query_lower.contains("download") || url.as_str().contains("=d");
+    }
+    false
+}
+
+fn make_google_new_window_handler<R: tauri::Runtime>(
+    app: AppHandle<R>,
+) -> impl Fn(tauri::Url, tauri::webview::NewWindowFeatures) -> NewWindowResponse<R> + Send + 'static
+{
+    move |url, _features| {
+        if is_google_download_url(&url) {
+            let app_bg = app.clone();
+            let url_str = url.to_string();
+            std::thread::spawn(move || {
+                let Some((wv, _)) = (if let Some(w) = app_bg.get_webview(GOOGLE_WEBVIEW_CHILD_LABEL) {
+                    Some((w, "docked"))
+                } else {
+                    app_bg.get_webview(GOOGLE_WEBVIEW_LABEL).map(|w| (w, "window"))
+                }) else {
+                    return;
+                };
+                if let Ok(encoded) = serde_json::to_string(&url_str) {
+                    let js = format!(
+                        r#"(function(u){{
+                            try {{
+                                var parsed = new URL(u);
+                                if (/^lh\d+\.googleusercontent\.com$/i.test(parsed.hostname)) {{
+                                    var clean = u.split('?')[0].replace(/=[^=/]+$/, '');
+                                    var seg = (clean.split('/').pop() || '').replace(/[^a-zA-Z0-9]/g, '');
+                                    var stem = 'GPhoto_' + (seg.slice(-12) || String(Date.now()));
+                                    fetch(u, {{ credentials: 'include' }}).catch(function(){{
+                                        return fetch(u, {{ mode: 'cors', credentials: 'omit' }});
+                                    }}).then(function(r){{
+                                        if (!r || !r.ok) throw new Error('HTTP ' + (r ? r.status : 0));
+                                        var ct = (r.headers.get('content-type') || '').toLowerCase();
+                                        return r.blob().then(function(b){{ return {{ b: b, ct: ct }}; }});
+                                    }}).then(function(res){{
+                                        var ext = res.ct.indexOf('png') >= 0 ? 'png' : res.ct.indexOf('webp') >= 0 ? 'webp' : res.ct.indexOf('tiff') >= 0 ? 'tif' : res.ct.indexOf('avif') >= 0 ? 'avif' : 'jpg';
+                                        var bu = URL.createObjectURL(res.b);
+                                        var a = document.createElement('a');
+                                        a.href = bu;
+                                        a.download = stem + '.' + ext;
+                                        a.style.display = 'none';
+                                        document.body.appendChild(a);
+                                        a.click();
+                                        setTimeout(function(){{ a.remove(); URL.revokeObjectURL(bu); }}, 60000);
+                                    }}).catch(function(){{
+                                        var f = document.createElement('iframe');
+                                        f.style.display = 'none';
+                                        f.src = u;
+                                        document.body.appendChild(f);
+                                        setTimeout(function(){{ f.remove(); }}, 30000);
+                                    }});
+                                    return;
+                                }}
+                            }} catch (_e) {{}}
+                            var f = document.createElement('iframe');
+                            f.style.display = 'none';
+                            f.src = u;
+                            document.body.appendChild(f);
+                            setTimeout(function(){{ f.remove(); }}, 30000);
+                        }})({encoded});"#
+                    );
+                    let _ = wv.eval(&js);
+                }
+            });
+            return NewWindowResponse::Deny;
+        }
+        if is_allowed_google_webview_url(&url) {
+            NewWindowResponse::Allow
+        } else {
+            if url.scheme() == "https" {
+                let _ = open_browser(url.as_str());
+            }
+            NewWindowResponse::Deny
+        }
+    }
+}
+
+fn make_google_download_handler(
+    core_dl: Arc<Core>,
+) -> impl Fn(Webview, DownloadEvent<'_>) -> bool + Send + Sync + 'static {
+    let pending: Arc<Mutex<HashMap<String, VecDeque<(PathBuf, Option<String>, bool)>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    move |_webview, event| match event {
+        DownloadEvent::Requested { url, destination } => {
+            let staging_dir = core_dl
+                .dir()
+                .join("remote")
+                .join("Google Photos")
+                .join(".webview-staging");
+            if fs::create_dir_all(&staging_dir).is_err() {
+                return false;
+            }
+            let raw_name = destination
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("google_photo");
+            let clean_name = safe_name(raw_name);
+            let staged_path = unique_path_in(&staging_dir, &clean_name);
+            let album = webview_state_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .album
+                .clone();
+            let open_in_develop = {
+                let mut guard = develop_next_lock().lock().unwrap_or_else(|e| e.into_inner());
+                let valid = guard.is_some_and(|exp| Instant::now() <= exp);
+                if !valid {
+                    *guard = None;
+                }
+                valid
+            };
+            *destination = staged_path.clone();
+            pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(url.as_str().to_string())
+                .or_default()
+                .push_back((staged_path, album.clone(), open_in_develop));
+            core_dl.emit(
+                "google-webview-status",
+                json!({
+                    "phase": "downloading",
+                    "filename": clean_name,
+                    "album": album,
+                    "open_in_develop": open_in_develop
+                }),
+            );
+            true
+        }
+        DownloadEvent::Finished { url, path, success } => {
+            let queued = pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(url.as_str())
+                .and_then(|q| q.pop_front());
+            let (staged, album, open_in_develop) = match queued {
+                Some((qpath, qalbum, qdev)) => (
+                    path.filter(|p| !p.as_os_str().is_empty()).or(Some(qpath)),
+                    qalbum,
+                    qdev,
+                ),
+                None => (path.filter(|p| !p.as_os_str().is_empty()), None, false),
+            };
+            if !success {
+                if let Some(p) = &staged {
+                    let _ = fs::remove_file(p);
+                }
+                core_dl.emit(
+                    "google-webview-status",
+                    json!({"phase": "error", "message": "Google Photos download did not finish"}),
+                );
+                return true;
+            }
+            if let Some(staged_path) = staged {
+                let core_bg = Arc::clone(&core_dl);
+                std::thread::spawn(move || {
+                    match ingest_google_webview_download(
+                        &core_bg,
+                        &staged_path,
+                        album.as_deref(),
+                        open_in_develop,
+                    ) {
+                        Ok(summary) => core_bg.emit("google-webview-imported", summary),
+                        Err(e) => core_bg.emit(
+                            "remote-error",
+                            json!(format!("Google Photos import failed: {e}")),
+                        ),
+                    }
+                });
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+pub fn google_webview_close(core: &Core, app: &AppHandle) {
+    if let Some(wv) = app.get_webview(GOOGLE_WEBVIEW_CHILD_LABEL) {
+        let _ = wv.close();
+    }
+    if let Some(win) = app.get_webview_window(GOOGLE_WEBVIEW_LABEL) {
+        let _ = win.close();
+    }
+    update_webview_state(core, false, false, "docked", String::new(), String::new());
+}
+
+pub fn google_webview_connect(core: &Arc<Core>, _app: &AppHandle) -> Result<Settings, String> {
+    update_settings(core, |s| s.google_webview_enabled = true)
+}
+
+pub fn google_webview_open(core: &Arc<Core>, app: &AppHandle) -> Result<(), String> {
+    google_webview_open_at(core, app, None)
+}
+
+pub fn google_webview_dock(
+    core: &Arc<Core>,
+    app: &AppHandle,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    target_url: Option<tauri::Url>,
+) -> Result<GoogleWebviewState, String> {
+    if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
+        return Err("Invalid WebView bounds".into());
+    }
+    let x = x.clamp(0.0, 16384.0);
+    let y = y.clamp(0.0, 16384.0);
+    let width = width.clamp(200.0, 16384.0);
+    let height = height.clamp(200.0, 16384.0);
+
+    let float_url = app
+        .get_webview_window(GOOGLE_WEBVIEW_LABEL)
+        .and_then(|win| {
+            let u = win.url().ok().filter(|u| is_allowed_google_webview_url(u));
+            let _ = win.close();
+            u
+        });
+
+    if let Some(wv) = app.get_webview(GOOGLE_WEBVIEW_CHILD_LABEL) {
+        if let Some(u) = target_url {
+            wv.navigate(u).map_err(es)?;
+        } else if let Some(u) = float_url {
+            wv.navigate(u).map_err(es)?;
+        }
+        wv.set_bounds(Rect {
+            position: LogicalPosition::new(x, y).into(),
+            size: LogicalSize::new(width, height).into(),
+        })
+        .map_err(es)?;
+        wv.show().map_err(es)?;
+        let cur_url = wv.url().map(|u| u.to_string()).unwrap_or_default();
+        let cur_title = webview_state_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .title
+            .clone();
+        return Ok(update_webview_state(core, true, true, "docked", cur_url, cur_title));
+    }
+
+    let url = match target_url.or(float_url) {
+        Some(u) => u,
+        None => tauri::Url::parse(GOOGLE_PHOTOS_WEB_URL).map_err(es)?,
+    };
+    let start_url_str = url.to_string();
+    let main_win = app.get_window("main").ok_or("Main window not found")?;
+
+    let core_load = Arc::clone(core);
+    let core_title = Arc::clone(core);
+    let builder = WebviewBuilder::new(GOOGLE_WEBVIEW_CHILD_LABEL, WebviewUrl::External(url))
+        .user_agent(GOOGLE_WEBVIEW_USER_AGENT)
+        .disable_drag_drop_handler();
+
+    #[cfg(target_os = "macos")]
+    let builder = builder.data_store_identifier(GOOGLE_WEBVIEW_DATA_STORE_ID);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.data_directory(core.dir().join("webview").join("google-photos"));
+
+    let dl_handler = make_google_download_handler(Arc::clone(core));
+    let nw_handler = make_google_new_window_handler(app.clone());
+    let builder = builder
+        .on_navigation(|url| {
+            if is_allowed_google_webview_url(url) {
+                true
+            } else {
+                if url.scheme() == "https" {
+                    let _ = open_browser(url.as_str());
+                }
+                false
+            }
+        })
+        .on_new_window(nw_handler)
+        .on_page_load(move |wv, _payload| {
+            let cur_url = wv.url().map(|u| u.to_string()).unwrap_or_default();
+            let (prev_title, cur_vis) = {
+                let st = webview_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+                let t = if st.url == cur_url { st.title.clone() } else { String::new() };
+                (t, st.visible)
+            };
+            update_webview_state(&core_load, true, cur_vis, "docked", cur_url, prev_title);
+        })
+        .on_document_title_changed(move |wv, title| {
+            let cur_url = wv.url().map(|u| u.to_string()).unwrap_or_default();
+            let cur_vis = webview_state_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .visible;
+            update_webview_state(&core_title, true, cur_vis, "docked", cur_url, title);
+        })
+        .on_download(dl_handler);
+
+    main_win
+        .add_child(builder, LogicalPosition::new(x, y), LogicalSize::new(width, height))
+        .map_err(es)?;
+
+    Ok(update_webview_state(
+        core,
+        true,
+        true,
+        "docked",
+        start_url_str,
+        String::new(),
+    ))
+}
+
+pub fn google_webview_set_bounds(
+    app: &AppHandle,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
+        return Err("Invalid WebView bounds".into());
+    }
+    if let Some(wv) = app.get_webview(GOOGLE_WEBVIEW_CHILD_LABEL) {
+        if width < 40.0 || height < 40.0 {
+            let _ = wv.hide();
+            return Ok(());
+        }
+        wv.set_bounds(Rect {
+            position: LogicalPosition::new(x.clamp(0.0, 16384.0), y.clamp(0.0, 16384.0)).into(),
+            size: LogicalSize::new(width.clamp(40.0, 16384.0), height.clamp(40.0, 16384.0)).into(),
+        })
+        .map_err(es)?;
+    }
+    Ok(())
+}
+
+pub fn google_webview_set_visible(core: &Core, app: &AppHandle, visible: bool) -> Result<(), String> {
+    if let Some(wv) = app.get_webview(GOOGLE_WEBVIEW_CHILD_LABEL) {
+        if visible {
+            wv.show().map_err(es)?;
+        } else {
+            wv.hide().map_err(es)?;
+        }
+        let next = {
+            let mut st = webview_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            st.open = true;
+            st.visible = visible;
+            st.mode = "docked".into();
+            st.clone()
+        };
+        core.emit("google-webview-state", json!(next));
+    }
+    Ok(())
+}
+
+pub fn google_webview_undock(core: &Arc<Core>, app: &AppHandle) -> Result<GoogleWebviewState, String> {
+    let cur_url = app.get_webview(GOOGLE_WEBVIEW_CHILD_LABEL).and_then(|wv| {
+        let u = wv.url().ok().filter(|u| is_allowed_google_webview_url(u));
+        let _ = wv.close();
+        u
+    });
+    google_webview_open_at(core, app, cur_url)?;
+    Ok(google_webview_state(app))
+}
+
+fn google_webview_open_at(core: &Arc<Core>, app: &AppHandle, initial_url: Option<tauri::Url>) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window(GOOGLE_WEBVIEW_LABEL) {
+        if let Some(u) = initial_url {
+            win.navigate(u).map_err(es)?;
+        }
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        let cur_url = win.url().map(|u| u.to_string()).unwrap_or_default();
+        let cur_title = webview_state_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .title
+            .clone();
+        update_webview_state(core, true, true, "window", cur_url, cur_title);
+        return Ok(());
+    }
+    let url = match initial_url {
+        Some(u) => u,
+        None => tauri::Url::parse(GOOGLE_PHOTOS_WEB_URL).map_err(es)?,
+    };
+    let start_url_str = url.to_string();
+    let core_load = Arc::clone(core);
+    let core_title = Arc::clone(core);
+    let core_close = Arc::clone(core);
+
+    let builder = WebviewWindowBuilder::new(app, GOOGLE_WEBVIEW_LABEL, WebviewUrl::External(url))
+        .title("Google Photos (Experimental) — Optixel Studio")
+        .inner_size(1200.0, 820.0)
+        .min_inner_size(760.0, 520.0)
+        .center()
+        .user_agent(GOOGLE_WEBVIEW_USER_AGENT)
+        .disable_drag_drop_handler();
+
+    #[cfg(target_os = "macos")]
+    let builder = builder.data_store_identifier(GOOGLE_WEBVIEW_DATA_STORE_ID);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.data_directory(core.dir().join("webview").join("google-photos"));
+
+    let dl_handler = make_google_download_handler(Arc::clone(core));
+    let nw_handler = make_google_new_window_handler(app.clone());
+    let win = builder
+        .on_navigation(|url| {
+            if is_allowed_google_webview_url(url) {
+                true
+            } else {
+                if url.scheme() == "https" {
+                    let _ = open_browser(url.as_str());
+                }
+                false
+            }
+        })
+        .on_new_window(nw_handler)
+        .on_page_load(move |win, _payload| {
+            let cur_url = win.url().map(|u| u.to_string()).unwrap_or_default();
+            let prev_title = {
+                let st = webview_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+                if st.url == cur_url { st.title.clone() } else { String::new() }
+            };
+            update_webview_state(&core_load, true, true, "window", cur_url, prev_title);
+        })
+        .on_document_title_changed(move |win, title| {
+            let cur_url = win.url().map(|u| u.to_string()).unwrap_or_default();
+            update_webview_state(&core_title, true, true, "window", cur_url, title);
+        })
+        .on_download(dl_handler)
+        .build()
+        .map_err(es)?;
+
+    update_webview_state(core, true, true, "window", start_url_str, String::new());
+    win.on_window_event(move |ev| {
+        if matches!(ev, tauri::WindowEvent::Destroyed) {
+            update_webview_state(&core_close, false, false, "docked", String::new(), String::new());
+        }
+    });
+    Ok(())
+}
+
+pub fn google_webview_state(app: &AppHandle) -> GoogleWebviewState {
+    let active = active_google_webview(app);
+    let mut st = webview_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    match active {
+        Some((_, mode)) => {
+            st.open = true;
+            st.mode = mode.into();
+        }
+        None => {
+            st.open = false;
+            st.visible = false;
+            st.mode = "docked".into();
+            st.url.clear();
+            st.title.clear();
+            st.album = None;
+            st.section = "photos".into();
+        }
+    }
+    st.clone()
+}
+
+pub fn google_webview_navigate(
+    core: &Arc<Core>,
+    app: &AppHandle,
+    target: &str,
+    query: Option<&str>,
+) -> Result<GoogleWebviewState, String> {
+    let url = build_google_webview_url(target, query)?;
+    let url_str = url.to_string();
+    if let Some(wv) = app.get_webview(GOOGLE_WEBVIEW_CHILD_LABEL) {
+        wv.navigate(url).map_err(es)?;
+        let _ = wv.show();
+        return Ok(update_webview_state(core, true, true, "docked", url_str, String::new()));
+    }
+    google_webview_open_at(core, app, Some(url))?;
+    Ok(update_webview_state(core, true, true, "window", url_str, String::new()))
+}
+
+pub fn google_webview_trigger_download(app: &AppHandle, open_in_develop: bool) -> Result<(), String> {
+    let (wv, mode) = active_google_webview(app).ok_or(
+        "Open the Google Photos WebView first, select photos or open an album, then click Import or Develop.",
+    )?;
+    let cur_url = wv
+        .url()
+        .map_err(|_| "Navigate to photos.google.com before importing.".to_string())?;
+    if cur_url.scheme() != "https" || cur_url.host_str() != Some("photos.google.com") {
+        return Err("Navigate to photos.google.com before importing.".into());
+    }
+    *develop_next_lock().lock().unwrap_or_else(|e| e.into_inner()) = if open_in_develop {
+        Some(Instant::now() + Duration::from_secs(20))
+    } else {
+        None
+    };
+    if mode == "window" {
+        if let Some(win) = app.get_webview_window(GOOGLE_WEBVIEW_LABEL) {
+            let _ = win.unminimize();
+            let _ = win.show();
+        }
+    } else {
+        let _ = wv.show();
+    }
+    let _ = wv.set_focus();
+    let mode_flag = if open_in_develop { "true" } else { "false" };
+    let script = format!(
+        r#"(function(forDevelop){{
+            function showToast(msg) {{
+                try {{
+                    var old = document.getElementById('optixel-gp-toast');
+                    if (old) old.remove();
+                    var el = document.createElement('div');
+                    el.id = 'optixel-gp-toast';
+                    el.textContent = msg;
+                    el.style.cssText = 'position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:2147483647;background:rgba(15,23,42,0.92);color:#f8fafc;border:1px solid rgba(56,189,248,0.45);padding:7px 14px;border-radius:999px;font:500 12px/1.3 -apple-system,BlinkMacSystemFont,sans-serif;box-shadow:0 8px 24px rgba(0,0,0,0.35);pointer-events:none;';
+                    document.body.appendChild(el);
+                    setTimeout(function(){{ if (el && el.parentNode) el.remove(); }}, 3600);
+                }} catch (_e) {{}}
+            }}
+
+            function toFullRes(raw) {{
+                if (!raw || typeof raw !== 'string') return null;
+                if (raw.indexOf('/a/') !== -1 || raw.indexOf('/a-/') !== -1) return null;
+                if (/=s(?:32|40|48|64|72|96)-/.test(raw)) return null;
+                if (!/^https:\/\/(?:lh\d+\.googleusercontent\.com|[^/]+\.usercontent\.google\.com)\//i.test(raw)) return null;
+                var qIdx = raw.indexOf('?');
+                var clean = qIdx >= 0 ? raw.slice(0, qIdx) : raw;
+                var base = clean.replace(/=[^=/]+$/, '');
+                var seg = (base.split('/').pop() || '').replace(/[^a-zA-Z0-9]/g, '');
+                var stem = 'GPhoto_' + (seg.slice(-12) || String(Date.now()));
+                return {{ base: base, stem: stem }};
+            }}
+
+            function extractBgUrl(el) {{
+                try {{
+                    var bg = (el.style && el.style.backgroundImage) || getComputedStyle(el).backgroundImage || '';
+                    var m = bg.match(/url\(["']?(https:\/\/(?:lh\d+\.googleusercontent\.com|[^/]+\.usercontent\.google\.com)\/[^"')]+)["']?\)/i);
+                    return m ? m[1] : null;
+                }} catch (_e) {{ return null; }}
+            }}
+
+            function extFromType(ct) {{
+                ct = (ct || '').toLowerCase();
+                if (ct.indexOf('png') >= 0) return 'png';
+                if (ct.indexOf('webp') >= 0) return 'webp';
+                if (ct.indexOf('tiff') >= 0) return 'tif';
+                if (ct.indexOf('avif') >= 0) return 'avif';
+                return 'jpg';
+            }}
+
+            async function downloadImageAsBlob(info) {{
+                var candidates = [
+                    [info.base + '=d', {{ mode: 'cors', credentials: 'omit' }}],
+                    [info.base + '=d', {{ credentials: 'include' }}],
+                    [info.base + '=s0', {{ mode: 'cors', credentials: 'omit' }}],
+                    [info.base + '=s0', {{ credentials: 'include' }}]
+                ];
+                for (var i = 0; i < candidates.length; i++) {{
+                    try {{
+                        var res = await fetch(candidates[i][0], candidates[i][1]);
+                        if (res && res.ok) {{
+                            var ct = (res.headers.get('content-type') || '').toLowerCase();
+                            if (!ct || ct.indexOf('image/') === 0 || ct.indexOf('application/octet-stream') === 0) {{
+                                var blob = await res.blob();
+                                if (blob && blob.size > 0) {{
+                                    var ext = extFromType(ct || blob.type);
+                                    var blobUrl = URL.createObjectURL(blob);
+                                    var a = document.createElement('a');
+                                    a.href = blobUrl;
+                                    a.download = info.stem + '.' + ext;
+                                    a.style.display = 'none';
+                                    document.body.appendChild(a);
+                                    a.click();
+                                    setTimeout(function() {{
+                                        a.remove();
+                                        URL.revokeObjectURL(blobUrl);
+                                    }}, 60000);
+                                    return true;
+                                }}
+                            }}
+                        }}
+                    }} catch (_e) {{}}
+                }}
+                return false;
+            }}
+
+            function collectPhotos() {{
+                var seen = Object.create(null);
+                var items = [];
+                function addInfo(info) {{
+                    if (info && !seen[info.base]) {{
+                        seen[info.base] = true;
+                        items.push(info);
+                    }}
+                }}
+
+                var checked = document.querySelectorAll('[role="checkbox"][aria-checked="true"]');
+                for (var i = 0; i < checked.length; i++) {{
+                    var cur = checked[i];
+                    var tile = null;
+                    for (var depth = 0; depth < 7 && cur && cur !== document.body; depth++) {{
+                        if (cur.querySelectorAll('[role="checkbox"]').length > 1) break;
+                        tile = cur;
+                        cur = cur.parentElement;
+                    }}
+                    if (!tile) continue;
+                    var imgs = tile.querySelectorAll('img');
+                    var picked = null;
+                    for (var j = 0; j < imgs.length; j++) {{
+                        var r = imgs[j].getBoundingClientRect();
+                        if (r.width >= 40 && r.height >= 40) {{
+                            var info = toFullRes(imgs[j].currentSrc || imgs[j].src);
+                            if (info) {{ picked = info; break; }}
+                        }}
+                    }}
+                    if (!picked) {{
+                        var bgNodes = [tile].concat(Array.prototype.slice.call(tile.querySelectorAll('[style*="googleusercontent"], [style*="usercontent.google.com"]')));
+                        for (var k = 0; k < bgNodes.length; k++) {{
+                            var bgUrl = extractBgUrl(bgNodes[k]);
+                            var info2 = toFullRes(bgUrl);
+                            if (info2) {{ picked = info2; break; }}
+                        }}
+                    }}
+                    addInfo(picked);
+                }}
+                if (items.length > 0) return items;
+
+                var isPhotoRoute = location.pathname.indexOf('/photo/') !== -1;
+                var allImgs = document.querySelectorAll('img');
+                var best = null;
+                var bestArea = 0;
+                for (var m = 0; m < allImgs.length; m++) {{
+                    var im = allImgs[m];
+                    var rect = im.getBoundingClientRect();
+                    if (rect.width < 150 || rect.height < 150) continue;
+                    if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= window.innerHeight || rect.left >= window.innerWidth) continue;
+                    var st = getComputedStyle(im);
+                    if (st.visibility === 'hidden' || st.opacity === '0') continue;
+                    var isLightbox = isPhotoRoute || (rect.width >= window.innerWidth * 0.45 && rect.height >= window.innerHeight * 0.45);
+                    if (!isLightbox) continue;
+                    var cand = toFullRes(im.currentSrc || im.src);
+                    if (!cand) continue;
+                    var area = rect.width * rect.height;
+                    if (area > bestArea) {{
+                        bestArea = area;
+                        best = cand;
+                    }}
+                }}
+                addInfo(best);
+                return items;
+            }}
+
+            function dispatchShiftD() {{
+                var ae = document.activeElement;
+                if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable)) {{ ae.blur(); }}
+                var target = document.body || document.documentElement;
+                if (!target) return;
+                ['keydown', 'keypress', 'keyup'].forEach(function(type) {{
+                    var ev = new KeyboardEvent(type, {{
+                        key: 'D',
+                        code: 'KeyD',
+                        shiftKey: true,
+                        bubbles: true,
+                        cancelable: true
+                    }});
+                    try {{
+                        Object.defineProperty(ev, 'keyCode', {{ get: function() {{ return 68; }} }});
+                        Object.defineProperty(ev, 'which', {{ get: function() {{ return 68; }} }});
+                        Object.defineProperty(ev, 'charCode', {{ get: function() {{ return 68; }} }});
+                    }} catch (_e) {{}}
+                    target.dispatchEvent(ev);
+                }});
+            }}
+
+            async function tryClickGoogleDownload() {{
+                var dlBtns = document.querySelectorAll('[aria-label="Download"], [data-tooltip="Download"]');
+                for (var i = 0; i < dlBtns.length; i++) {{
+                    var br = dlBtns[i].getBoundingClientRect();
+                    if (br.width > 0 && br.height > 0) {{
+                        dlBtns[i].click();
+                        return true;
+                    }}
+                }}
+
+                var moreBtns = document.querySelectorAll('[aria-label="More options"], [data-tooltip="More options"]');
+                for (var j = 0; j < moreBtns.length; j++) {{
+                    var mr = moreBtns[j].getBoundingClientRect();
+                    if (mr.width > 0 && mr.height > 0) {{
+                        moreBtns[j].click();
+                        await new Promise(function(r) {{ setTimeout(r, 180); }});
+                        var menuItems = document.querySelectorAll('[role="menuitem"]');
+                        for (var k = 0; k < menuItems.length; k++) {{
+                            var item = menuItems[k];
+                            var ir = item.getBoundingClientRect();
+                            if (ir.width <= 0 || ir.height <= 0) continue;
+                            var txt = ((item.getAttribute('aria-label') || '') + ' ' + (item.textContent || '')).trim().toLowerCase();
+                            if (txt.indexOf('download') !== -1) {{
+                                item.click();
+                                return true;
+                            }}
+                        }}
+                    }}
+                }}
+                return false;
+            }}
+
+            (async function run() {{
+                var photos = collectPhotos();
+                if (photos.length > 0) {{
+                    showToast((forDevelop ? 'Opening ' : 'Importing ') + photos.length + ' photo(s) ' + (forDevelop ? 'in Optixel Develop…' : 'into Optixel…'));
+                    var okCount = 0;
+                    for (var i = 0; i < photos.length; i++) {{
+                        if (i > 0) await new Promise(function(r) {{ setTimeout(r, 180); }});
+                        if (await downloadImageAsBlob(photos[i])) okCount++;
+                    }}
+                    if (okCount === 0) {{
+                        if (!(await tryClickGoogleDownload())) dispatchShiftD();
+                    }}
+                    return;
+                }}
+
+                if (await tryClickGoogleDownload()) {{
+                    showToast(forDevelop ? 'Downloading for Optixel Develop…' : 'Downloading into Optixel…');
+                    return;
+                }}
+
+                if (location.pathname.indexOf('/album/') !== -1 || location.pathname.indexOf('/share/') !== -1) {{
+                    showToast(forDevelop ? 'Downloading album for Optixel Develop…' : 'Downloading album into Optixel…');
+                    dispatchShiftD();
+                    return;
+                }}
+
+                showToast(forDevelop ? 'Open a photo or check photo(s) in Google Photos first' : 'Check photo(s) or open an album in Google Photos first');
+            }})();
+        }})({mode_flag});"#
+    );
+    wv.eval(&script).map_err(es)
+}
+
+pub fn google_webview_reload(app: &AppHandle) -> Result<(), String> {
+    let (wv, _) = active_google_webview(app).ok_or("Google Photos WebView is not open")?;
+    wv.reload().map_err(es)
+}
+
+pub fn google_webview_tile(core: &Arc<Core>, app: &AppHandle) -> Result<(), String> {
+    if app.get_webview(GOOGLE_WEBVIEW_CHILD_LABEL).is_some() {
+        google_webview_undock(core, app)?;
+    } else {
+        google_webview_open(core, app)?;
+    }
+    let main_win = app
+        .get_window("main")
+        .ok_or("Main window not found")?;
+    let g_win = app
+        .get_webview_window(GOOGLE_WEBVIEW_LABEL)
+        .ok_or("Google Photos WebView not found")?;
+    let monitor = main_win
+        .current_monitor()
+        .map_err(es)?
+        .or(main_win.primary_monitor().map_err(es)?)
+        .ok_or("No monitor detected")?;
+    let work = monitor.work_area();
+    let x = work.position.x;
+    let y = work.position.y;
+    let w = work.size.width;
+    let h = work.size.height;
+    let left_w = ((w as f64) * 0.56).round() as u32;
+    let right_w = w.saturating_sub(left_w).max(400);
+
+    let _ = main_win.unminimize();
+    let _ = main_win.set_position(PhysicalPosition::new(x, y));
+    let _ = main_win.set_size(PhysicalSize::new(left_w, h));
+
+    let _ = g_win.unminimize();
+    let _ = g_win.show();
+    let _ = g_win.set_position(PhysicalPosition::new(x + left_w as i32, y));
+    let _ = g_win.set_size(PhysicalSize::new(right_w, h));
+    let _ = g_win.set_focus();
+    Ok(())
+}
+
+pub fn google_webview_clear_session(core: &Core, app: &AppHandle) -> Result<(), String> {
+    if let Some((wv, _)) = active_google_webview(app) {
+        let res = wv.clear_all_browsing_data().map_err(es);
+        let _ = wv.close();
+        update_webview_state(core, false, false, "docked", String::new(), String::new());
+        res?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let blank = tauri::Url::parse("about:blank").map_err(es)?;
+        let tmp = WebviewWindowBuilder::new(app, "google-photos-webview-clear", WebviewUrl::External(blank))
+            .visible(false)
+            .data_store_identifier(GOOGLE_WEBVIEW_DATA_STORE_ID)
+            .build()
+            .map_err(es)?;
+        let res = tmp.clear_all_browsing_data().map_err(es);
+        let _ = tmp.close();
+        res?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let dir = core.dir().join("webview").join("google-photos");
+        if dir.exists() {
+            fs::remove_dir_all(&dir).map_err(es)?;
+        }
+    }
+    let _ = core;
+    Ok(())
+}
+
+fn unique_path_in(dir: &Path, filename: &str) -> PathBuf {
+    let candidate = dir.join(filename);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let p = Path::new(filename);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("photo");
+    let ext = p.extension().and_then(|e| e.to_str());
+    let mut n = 2usize;
+    loop {
+        let next_name = match ext {
+            Some(e) if !e.is_empty() => format!("{stem}_{n}.{e}"),
+            _ => format!("{stem}_{n}"),
+        };
+        let next = dir.join(next_name);
+        if !next.exists() {
+            return next;
+        }
+        n += 1;
+    }
+}
+
+fn is_zip_file(path: &Path) -> bool {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+    {
+        return true;
+    }
+    let mut buf = [0u8; 4];
+    fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .is_ok()
+        && &buf == b"PK\x03\x04"
+}
+
+fn infer_image_ext(path: &Path) -> Option<&'static str> {
+    let mut f = fs::File::open(path).ok()?;
+    let mut buf = [0u8; 64];
+    let n = f.read(&mut buf).ok()?;
+    match image::guess_format(&buf[..n]).ok()? {
+        image::ImageFormat::Jpeg => Some("jpg"),
+        image::ImageFormat::Png => Some("png"),
+        image::ImageFormat::WebP => Some("webp"),
+        image::ImageFormat::Tiff => Some("tif"),
+        image::ImageFormat::Avif => Some("avif"),
+        _ => None,
+    }
+}
+
+fn move_or_dedup_into(src: &Path, dest_dir: &Path, filename: &str) -> Result<(PathBuf, bool), String> {
+    let existing = dest_dir.join(filename);
+    if existing.is_file() {
+        if let (Ok(sm), Ok(dm)) = (fs::metadata(src), fs::metadata(&existing)) {
+            if sm.len() == dm.len() {
+                let _ = fs::remove_file(src);
+                return Ok((existing, false));
+            }
+        }
+    }
+    let target = unique_path_in(dest_dir, filename);
+    if fs::rename(src, &target).is_err() {
+        fs::copy(src, &target).map_err(es)?;
+        let _ = fs::remove_file(src);
+    }
+    Ok((target, true))
+}
+
+pub(crate) fn ingest_google_webview_download(
+    core: &Arc<Core>,
+    staged: &Path,
+    album: Option<&str>,
+    open_in_develop: bool,
+) -> Result<Value, String> {
+    let google_root = core.dir().join("remote").join("Google Photos");
+    let staging_dir = google_root.join(".webview-staging");
+    let album_clean = album
+        .map(safe_name)
+        .filter(|s| !s.is_empty() && s != "untitled");
+    let dest_dir = match &album_clean {
+        Some(a) => google_root.join(a),
+        None => google_root.clone(),
+    };
+    fs::create_dir_all(&dest_dir).map_err(es)?;
+    fs::create_dir_all(&staging_dir).map_err(es)?;
+    let staging_canon = fs::canonicalize(&staging_dir).map_err(es)?;
+    let staged_canon = fs::canonicalize(staged).map_err(es)?;
+    if !staged_canon.starts_with(&staging_canon) {
+        return Err("Refusing to ingest download outside staging directory".into());
+    }
+
+    let mut extracted = 0usize;
+    let mut skipped = 0usize;
+    let mut touched_paths: Vec<PathBuf> = Vec::new();
+
+    if is_zip_file(&staged_canon) {
+        let res = (|| -> Result<(), String> {
+            let file = fs::File::open(&staged_canon).map_err(es)?;
+            let mut archive = zip::ZipArchive::new(file).map_err(es)?;
+            if archive.len() > MAX_ZIP_ENTRIES {
+                return Err(format!(
+                    "Archive contains too many entries ({} > {})",
+                    archive.len(),
+                    MAX_ZIP_ENTRIES
+                ));
+            }
+            let mut total_bytes: u64 = 0;
+            for i in 0..archive.len() {
+                let mut entry = archive.by_index(i).map_err(es)?;
+                if entry.is_dir() {
+                    continue;
+                }
+                let entry_name = entry.name().map_err(es)?.to_string();
+                if entry_name.starts_with("__MACOSX/") || entry_name.contains("/__MACOSX/") {
+                    continue;
+                }
+                let Some(base) = Path::new(&entry_name).file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if base.starts_with("._") || base.starts_with('.') {
+                    continue;
+                }
+                let clean = safe_name(base);
+                if !develop::is_supported(Path::new(&clean)) {
+                    skipped += 1;
+                    continue;
+                }
+                let part = unique_path_in(&staging_dir, &format!("{clean}.part"));
+                let write_res = (|| -> Result<u64, String> {
+                    let mut out = fs::File::create(&part).map_err(es)?;
+                    io::copy(&mut (&mut entry).take(MAX_ZIP_ENTRY_BYTES + 1), &mut out).map_err(es)
+                })();
+                match write_res {
+                    Ok(n) if n <= MAX_ZIP_ENTRY_BYTES => {
+                        total_bytes = total_bytes.saturating_add(n);
+                        if total_bytes > MAX_ZIP_TOTAL_BYTES {
+                            let _ = fs::remove_file(&part);
+                            return Err("Archive total extracted size exceeds limit".into());
+                        }
+                        let (dest_path, placed) = move_or_dedup_into(&part, &dest_dir, &clean)?;
+                        touched_paths.push(dest_path);
+                        if placed {
+                            extracted += 1;
+                        }
+                    }
+                    _ => {
+                        let _ = fs::remove_file(&part);
+                        skipped += 1;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        let _ = fs::remove_file(&staged_canon);
+        res?;
+    } else {
+        let raw_name = staged_canon
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("google_photo");
+        let clean = safe_name(raw_name);
+        let final_name = if develop::is_supported(Path::new(&clean)) {
+            clean
+        } else if let Some(ext) = infer_image_ext(&staged_canon) {
+            let stem = Path::new(&clean)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("google_photo");
+            format!("{stem}.{ext}")
+        } else {
+            clean
+        };
+        if !develop::is_supported(Path::new(&final_name)) {
+            let _ = fs::remove_file(&staged_canon);
+            core.emit(
+                "google-webview-status",
+                json!({"phase": "skipped", "filename": final_name}),
+            );
+            return Ok(json!({
+                "folder": dest_dir,
+                "album": album_clean,
+                "imported": 0,
+                "skipped": 1,
+                "extracted": 0,
+                "ids": [],
+                "open_in_develop": false,
+            }));
+        }
+        let (dest_path, placed) = move_or_dedup_into(&staged_canon, &dest_dir, &final_name)?;
+        touched_paths.push(dest_path);
+        if placed {
+            extracted += 1;
+        }
+    }
+
+    let ids = catalog::import(core, &dest_dir, &|done, total| {
+        core.emit(
+            "import-progress",
+            json!({"label": "Importing Google Photos", "done": done, "total": total}),
+        );
+    })?;
+    let imported = ids.len();
+    let mut photo_ids: Vec<i64> = Vec::new();
+    if !touched_paths.is_empty() {
+        let db = core.db();
+        if let Ok(mut st) =
+            db.prepare_cached("SELECT id FROM photos WHERE path = ? AND master_id IS NULL LIMIT 1")
+        {
+            for p in &touched_paths {
+                let p_str = p.to_string_lossy();
+                if let Ok(id) = st.query_row([p_str.as_ref()], |r| r.get::<_, i64>(0)) {
+                    if !photo_ids.contains(&id) {
+                        photo_ids.push(id);
+                    }
+                }
+            }
+        }
+    }
+    if photo_ids.is_empty() {
+        photo_ids = ids.clone();
+    }
+    core.emit("catalog-changed", json!({}));
+    crate::auto::after_import(core, ids, "cloud");
+
+    Ok(json!({
+        "folder": dest_dir,
+        "album": album_clean,
+        "imported": imported,
+        "skipped": skipped,
+        "extracted": extracted,
+        "ids": photo_ids,
+        "open_in_develop": open_in_develop,
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1405,5 +2681,226 @@ mod tests {
         let err = immich(&core).unwrap_err();
         assert!(err.contains("http or https"), "unexpected error: {err}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn google_webview_url_policy_allows_https_and_blocks_local_schemes() {
+        let ok_urls = [
+            "https://photos.google.com/",
+            "https://accounts.google.com/v3/signin",
+            "about:blank",
+            "blob:https://photos.google.com/12345",
+        ];
+        for u in ok_urls {
+            let parsed = tauri::Url::parse(u).unwrap();
+            assert!(is_allowed_google_webview_url(&parsed), "expected allowed URL: {u}");
+        }
+        let blocked_urls = [
+            "http://photos.google.com/",
+            "file:///etc/passwd",
+            "tauri://localhost",
+            "asset://localhost/thumb.jpg",
+            "ipc://localhost/cmd",
+            "javascript:alert(1)",
+            "data:text/html,<h1>hi</h1>",
+        ];
+        for u in blocked_urls {
+            let parsed = tauri::Url::parse(u).unwrap();
+            assert!(!is_allowed_google_webview_url(&parsed), "expected blocked URL: {u}");
+        }
+    }
+
+    #[test]
+    fn google_webview_ingest_single_image_and_dedup() {
+        let dir = std::env::temp_dir().join(format!("ols-gwebview-single-{}", crate::new_token()));
+        let core = Arc::new(Core::open(dir.clone()).unwrap());
+        let staging = core.dir().join("remote").join("Google Photos").join(".webview-staging");
+        fs::create_dir_all(&staging).unwrap();
+
+        let mut jpeg = vec![];
+        image::DynamicImage::new_rgb8(8, 8)
+            .write_to(&mut io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+            .unwrap();
+
+        let first = staging.join("IMG_1001.JPG");
+        fs::write(&first, &jpeg).unwrap();
+        let r1 = ingest_google_webview_download(&core, &first, None, false).unwrap();
+        assert_eq!(r1["imported"].as_u64(), Some(1));
+        assert_eq!(r1["extracted"].as_u64(), Some(1));
+        assert_eq!(r1["skipped"].as_u64(), Some(0));
+        assert_eq!(r1["open_in_develop"].as_bool(), Some(false));
+        let first_id = r1["ids"].as_array().and_then(|a| a.first()).and_then(|v| v.as_i64());
+        assert!(first_id.is_some(), "expected catalog id for newly imported photo");
+        assert!(!first.exists(), "staged file should be moved out");
+
+        let second = staging.join("IMG_1001.JPG");
+        fs::write(&second, &jpeg).unwrap();
+        let r2 = ingest_google_webview_download(&core, &second, None, true).unwrap();
+        assert_eq!(r2["imported"].as_u64(), Some(0));
+        assert_eq!(r2["extracted"].as_u64(), Some(0));
+        assert_eq!(r2["open_in_develop"].as_bool(), Some(true));
+        assert_eq!(
+            r2["ids"].as_array().and_then(|a| a.first()).and_then(|v| v.as_i64()),
+            first_id,
+            "deduplicated re-download must still resolve existing catalog id for Develop"
+        );
+        assert!(!second.exists(), "duplicate staged file should be removed");
+
+        let dest = core.dir().join("remote").join("Google Photos");
+        let files: Vec<_> = fs::read_dir(&dest)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().is_file())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn google_webview_ingest_zip_extracts_images_and_blocks_traversal() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("ols-gwebview-zip-{}", crate::new_token()));
+        let core = Arc::new(Core::open(dir.clone()).unwrap());
+        let staging = core.dir().join("remote").join("Google Photos").join(".webview-staging");
+        fs::create_dir_all(&staging).unwrap();
+
+        let mut jpeg = vec![];
+        image::DynamicImage::new_rgb8(8, 8)
+            .write_to(&mut io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+            .unwrap();
+
+        let zip_path = staging.join("Photos-001.zip");
+        {
+            let f = fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("../../escaped.jpg", opts).unwrap();
+            zw.write_all(&jpeg).unwrap();
+            zw.start_file("Album/IMG_2002.jpg", opts).unwrap();
+            zw.write_all(&jpeg).unwrap();
+            zw.start_file("Album/IMG_2002.jpg.supplemental-metadata.json", opts).unwrap();
+            zw.write_all(br#"{"title":"IMG_2002"}"#).unwrap();
+            zw.start_file("__MACOSX/Album/._IMG_2002.jpg", opts).unwrap();
+            zw.write_all(b"junk").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let res = ingest_google_webview_download(&core, &zip_path, None, false).unwrap();
+        assert_eq!(res["imported"].as_u64(), Some(2));
+        assert_eq!(res["extracted"].as_u64(), Some(2));
+        assert_eq!(res["skipped"].as_u64(), Some(1));
+        assert_eq!(res["ids"].as_array().map(|a| a.len()), Some(2));
+        assert!(!zip_path.exists(), "temporary zip archive should be removed");
+        assert!(!core.dir().join("escaped.jpg").exists(), "path traversal must be blocked");
+
+        let dest = core.dir().join("remote").join("Google Photos");
+        assert!(dest.join("escaped.jpg").is_file());
+        assert!(dest.join("IMG_2002.jpg").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn google_webview_context_parses_sections_and_albums() {
+        assert_eq!(
+            parse_google_webview_context("https://photos.google.com/", "Photos - Google Photos"),
+            ("photos".into(), None)
+        );
+        assert_eq!(
+            parse_google_webview_context("https://photos.google.com/u/1/favorites", "Favorites - Google Photos"),
+            ("favorites".into(), None)
+        );
+        assert_eq!(
+            parse_google_webview_context("https://photos.google.com/albums", "Albums - Google Photos"),
+            ("albums".into(), None)
+        );
+        assert_eq!(
+            parse_google_webview_context("https://photos.google.com/search/_tra_", "Recently added - Google Photos"),
+            ("recent".into(), None)
+        );
+        assert_eq!(
+            parse_google_webview_context("https://photos.google.com/search/tokyo", "tokyo - Google Photos"),
+            ("search".into(), None)
+        );
+        assert_eq!(
+            parse_google_webview_context("https://photos.google.com/u/0/album/AF1QipN123", "Japan Trip 2025 - Google Photos"),
+            ("album".into(), Some("Japan Trip 2025".into()))
+        );
+        assert_eq!(
+            parse_google_webview_context("https://photos.google.com/album/AF1QipN123", "Google Photos"),
+            ("album".into(), None)
+        );
+    }
+
+    #[test]
+    fn google_webview_url_builder_encodes_search_queries() {
+        assert_eq!(
+            build_google_webview_url("photos", None).unwrap().as_str(),
+            "https://photos.google.com/"
+        );
+        assert_eq!(
+            build_google_webview_url("favorites", None).unwrap().as_str(),
+            "https://photos.google.com/favorites"
+        );
+        assert_eq!(
+            build_google_webview_url("albums", None).unwrap().as_str(),
+            "https://photos.google.com/albums"
+        );
+        assert_eq!(
+            build_google_webview_url("recent", None).unwrap().as_str(),
+            "https://photos.google.com/search/_tra_"
+        );
+        assert_eq!(
+            build_google_webview_url("search", Some("tokyo trip & food")).unwrap().as_str(),
+            "https://photos.google.com/search/tokyo%20trip%20%26%20food"
+        );
+        assert!(build_google_webview_url("invalid", None).is_err());
+    }
+
+    #[test]
+    fn google_webview_ingest_into_album_subfolder() {
+        let dir = std::env::temp_dir().join(format!("ols-gwebview-album-{}", crate::new_token()));
+        let core = Arc::new(Core::open(dir.clone()).unwrap());
+        let staging = core.dir().join("remote").join("Google Photos").join(".webview-staging");
+        fs::create_dir_all(&staging).unwrap();
+
+        let mut jpeg = vec![];
+        image::DynamicImage::new_rgb8(8, 8)
+            .write_to(&mut io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+            .unwrap();
+
+        let staged = staging.join("IMG_3001.jpg");
+        fs::write(&staged, &jpeg).unwrap();
+        let res = ingest_google_webview_download(&core, &staged, Some("Japan/Trip: 2025"), true).unwrap();
+        assert_eq!(res["imported"].as_u64(), Some(1));
+        assert_eq!(res["album"].as_str(), Some("Japan_Trip_ 2025"));
+        assert_eq!(res["open_in_develop"].as_bool(), Some(true));
+        assert_eq!(res["ids"].as_array().map(|a| a.len()), Some(1));
+
+        let dest = core.dir().join("remote").join("Google Photos").join("Japan_Trip_ 2025");
+        assert!(dest.join("IMG_3001.jpg").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn google_webview_download_url_classifier() {
+        assert!(is_google_download_url(&tauri::Url::parse("https://lh3.googleusercontent.com/abc=d").unwrap()));
+        assert!(is_google_download_url(&tauri::Url::parse("https://video-downloads.googleusercontent.com/xyz").unwrap()));
+        assert!(is_google_download_url(&tauri::Url::parse("https://photos.google.com/share/download/123").unwrap()));
+        assert!(!is_google_download_url(&tauri::Url::parse("https://photos.google.com/albums").unwrap()));
+        assert!(!is_google_download_url(&tauri::Url::parse("https://accounts.google.com/v3/signin").unwrap()));
+        assert!(!is_google_download_url(&tauri::Url::parse("http://lh3.googleusercontent.com/abc=d").unwrap()));
+    }
+
+    #[test]
+    fn google_webview_url_allowlist_blocks_untrusted_origins() {
+        assert!(is_allowed_google_webview_url(&tauri::Url::parse("about:blank").unwrap()));
+        assert!(is_allowed_google_webview_url(&tauri::Url::parse("https://photos.google.com/").unwrap()));
+        assert!(is_allowed_google_webview_url(&tauri::Url::parse("https://accounts.google.com/v3/signin").unwrap()));
+        assert!(is_allowed_google_webview_url(&tauri::Url::parse("https://lh3.googleusercontent.com/abc").unwrap()));
+        assert!(is_allowed_google_webview_url(&tauri::Url::parse("blob:https://photos.google.com/1234-5678").unwrap()));
+        assert!(!is_allowed_google_webview_url(&tauri::Url::parse("https://evil.example.com/").unwrap()));
+        assert!(!is_allowed_google_webview_url(&tauri::Url::parse("blob:https://evil.example.com/1234").unwrap()));
+        assert!(!is_allowed_google_webview_url(&tauri::Url::parse("javascript:alert(1)").unwrap()));
+        assert!(!is_allowed_google_webview_url(&tauri::Url::parse("file:///etc/passwd").unwrap()));
     }
 }

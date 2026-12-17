@@ -472,7 +472,16 @@ export function CloudBrowser({ account, action, onPick, onClose }: { account: Cl
 function Services({ settings, onConnect }: { settings: Settings; onConnect: (s: Source) => void }) {
   const rows: [Source, string, string, boolean][] = [
     ["immich", "Immich", settings.immich_url ? `Connected to ${settings.immich_url}` : "Browse albums in place; edits are saved back as stacks.", !!settings.immich_url],
-    ["google", "Google Photos", settings.google_client_id ? "Signed in" : "Pick photos to download; edits are uploaded as new photos.", !!settings.google_client_id],
+    [
+      "google",
+      "Google Photos",
+      settings.google_client_id
+        ? "Signed in via Google Cloud API"
+        : settings.google_webview_enabled
+          ? "Connected via Embedded WebView (Experimental — photos.google.com)"
+          : "Browse via Embedded WebView (Experimental, no API key) or connect via Google Cloud API.",
+      Boolean(settings.google_client_id || settings.google_webview_enabled),
+    ],
     [
       "apple",
       "Apple iCloud Photos",
@@ -649,7 +658,7 @@ export function Duplicate({ settings, selected, jobs, dupJobs }: { settings: Set
       ["drive", "Network drive", settings.network_drives.length > 0],
       ...(which === "from" ? ([["photos", `Selected photos (${selected.length})`, selected.length > 0]] as [Kind, string, boolean][]) : []),
       ["immich", which === "from" ? "Immich album" : "Immich", !!settings.immich_url],
-      ["google", which === "from" ? "Google Photos picks" : "Google Photos", !!settings.google_client_id],
+      ["google", which === "from" ? "Google Photos imports" : "Google Photos", which === "from" ? Boolean(settings.google_client_id || settings.google_webview_enabled) : Boolean(settings.google_client_id)],
       ["apple", which === "from" ? "Apple iCloud Photos" : "Apple Photos", !!settings.apple_photos_path],
       ["amazon", which === "from" ? "Amazon Photos" : "Amazon Photos", !!settings.amazon_photos_path],
       ["adobe", which === "from" ? "Adobe Cloud Photos" : "Adobe Creative Cloud", !!settings.adobe_cloud_path],
@@ -712,7 +721,11 @@ export function Duplicate({ settings, selected, jobs, dupJobs }: { settings: Set
             <p className="text-neutral-400">Uploaded to your Immich library; files it has already are skipped.</p>
           ))}
         {d.kind === "google" && (
-          <p className="text-neutral-400">{which === "from" ? "The photos you picked from Google Photos." : "Uploaded to your Google Photos library as new photos."}</p>
+          <p className="text-neutral-400">
+            {which === "from"
+              ? "Photos downloaded or picked from Google Photos."
+              : "Uploaded to your Google Photos library as new photos (requires Google Cloud API)."}
+          </p>
         )}
         {d.kind === "cloud" && (
           <div className="space-y-1">

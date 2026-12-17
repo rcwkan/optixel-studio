@@ -65,8 +65,16 @@ export function LensPanel(p: WholeProps & { autoCa: () => void }) {
   );
 }
 
-export function TransformPanel(p: WholeProps & { tool: string; setTool: (t: "none" | "guides") => void; upright: (mode: string) => void }) {
-  const { dev, change, S } = p;
+export function TransformPanel(
+  p: WholeProps & {
+    tool: string;
+    setTool: (t: "none" | "guides") => void;
+    upright: (mode: string) => void;
+    onAdjustStart?: () => void;
+    onAdjustEnd?: () => void;
+  },
+) {
+  const { dev, change, S, onAdjustStart, onAdjustEnd } = p;
   const t = dev.transform;
   const clearGuides = () =>
     change({ ...dev, transform: { ...t, guides: [], ...(t.upright === "guided" && { upright: "off", vertical: 0, horizontal: 0, rotate: 0 }) } }, "Clear guides");
@@ -92,9 +100,9 @@ export function TransformPanel(p: WholeProps & { tool: string; setTool: (t: "non
           )}
         </p>
       )}
-      {S("Vertical", ["transform", "vertical"], -100, 100)}
-      {S("Horizontal", ["transform", "horizontal"], -100, 100)}
-      {S("Rotate", ["transform", "rotate"], -10, 10, { step: 0.1, digits: 1 })}
+      {S("Vertical", ["transform", "vertical"], -100, 100, { onAdjustStart, onAdjustEnd })}
+      {S("Horizontal", ["transform", "horizontal"], -100, 100, { onAdjustStart, onAdjustEnd })}
+      {S("Rotate", ["transform", "rotate"], -10, 10, { step: 0.1, digits: 1, onAdjustStart, onAdjustEnd })}
       {S("Aspect", ["transform", "aspect"], -100, 100)}
       {S("Scale", ["transform", "scale"], 50, 150)}
       {S("X offset", ["transform", "offset_x"], -100, 100, { step: 0.1, digits: 1 })}

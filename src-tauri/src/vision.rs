@@ -57,10 +57,10 @@ pub struct Metrics {
     pub phash: String,
     /// Native C++ focus-peaking score (0-100): over the eyes when there are faces, else the frame.
     pub focus_peaking_score: f32,
-    /// The most closed face's eye aspect ratio (from its landmarks: about 0.3 open, under 0.2 shut); None
-    /// without faces or without the landmark model.
+    /// The most closed main face's eye aspect ratio (about 0.3 open, under `faces::BLINK_EAR` shut); None without
+    /// the face mesh model, or when no face's eyes are large and sharp enough to be read.
     pub eye_openness: Option<f32>,
-    /// A face (from the face scan) with both eyes shut, by its landmarks. Never without faces.
+    /// A main face with both eyes shut. False too when `eye_openness` is None: nobody's eyes were read.
     pub blink_detected: bool,
     /// Technical photo quality (0-100) from local AI quality model (Lumina v2 or TOPIQ), or None without the model.
     pub ai_quality: Option<f32>,
@@ -143,7 +143,7 @@ fn area(src: &[f32], w: usize, h: usize, nw: usize, nh: usize) -> Vec<f32> {
 }
 
 /// Separable Gaussian with an exact kernel (the re-blur ratio relies on σ), edges clamped.
-fn gauss(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
+pub(crate) fn gauss(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
     let r = (3.0 * sigma).ceil() as isize;
     let k: Vec<f32> = (-r..=r).map(|i| (-((i * i) as f32) / (2.0 * sigma * sigma)).exp()).collect();
     let total: f32 = k.iter().sum();
@@ -162,7 +162,7 @@ fn gauss(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
 }
 
 /// Sobel gradient as a per-pixel derivative, edges clamped.
-fn sobel(v: &[f32], w: usize, h: usize) -> Vec<[f32; 2]> {
+pub(crate) fn sobel(v: &[f32], w: usize, h: usize) -> Vec<[f32; 2]> {
     (0..w * h)
         .into_par_iter()
         .map(|i| {
@@ -365,7 +365,7 @@ pub fn analyse(img: &DynamicImage, edge: u32, judge: u32, subject: Option<[f32; 
 
 /// Native C++ focus peaking: the eyes' sharpness when the face scan found faces (on the larger `detail`
 /// copy, where a group's eyes are more than a few pixels), else the frame's. Closed eyes come from the
-/// faces' landmarks (`faces::eye_openness`), not from here.
+/// faces' landmarks (`faces::eye_aspects`), not from here.
 fn focus_and_blink(small: &Rgb, detail: &Rgb, eyes: &[[[f32; 2]; 2]], m: &mut Metrics) {
     let s = if eyes.is_empty() { small } else { detail };
     if s.w < 8 || s.h < 8 {
